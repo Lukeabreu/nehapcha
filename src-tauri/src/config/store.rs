@@ -1,4 +1,9 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::model::{
     AppConfig, AudioConfig, CaptureConfig, CaptureMode, ConfigError, ConfigWarning, Locale,
@@ -39,13 +44,22 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), Config
         fs::create_dir_all(parent)?;
     }
 
-    let file_name = path
-        .file_name()
-        .map(|name| format!("{}.tmp", name.to_string_lossy()))
-        .unwrap_or_else(|| "config.toml.tmp".to_owned());
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let file_name = format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.toml".to_owned()),
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    );
     let tmp_path = path.with_file_name(file_name);
 
-    let write_result = fs::write(&tmp_path, bytes);
+    let write_result = (|| {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
     if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp_path);
         return Err(ConfigError::Io(err));

@@ -69,7 +69,14 @@ pub fn import_legacy(source: &Path, destination: &Path) -> Result<ImportReport, 
         });
     }
 
-    let mut loaded = read_legacy_config(&source_canonical)?;
+    // A broken legacy config.toml must not stop the pairings from coming across.
+    let mut loaded = read_legacy_config(&source_canonical).unwrap_or_else(|_| ConfigLoad {
+        config: AppConfig::default(),
+        warnings: vec![ConfigWarning::new(
+            "config.toml",
+            "legacy config.toml could not be read; imported defaults",
+        )],
+    });
     import_paired_devices(&source_canonical, destination, &mut loaded.warnings)?;
     import_sound(&source_canonical, destination, &mut loaded)?;
     save_atomic(&destination.join("config.toml"), &loaded.config)?;
@@ -121,8 +128,16 @@ fn import_paired_devices(
         return Ok(());
     }
 
+    let target = destination.join("paired_devices.json");
+    if target.exists() {
+        warnings.push(ConfigWarning::new(
+            "paired_devices.json",
+            "paired devices already exist here; the legacy file was not copied over them",
+        ));
+        return Ok(());
+    }
     let bytes = fs::read(&source_devices)?;
-    write_bytes_atomic(&destination.join("paired_devices.json"), &bytes)
+    write_bytes_atomic(&target, &bytes)
 }
 
 fn import_sound(
