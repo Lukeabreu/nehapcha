@@ -4,7 +4,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use screenshots::Monitor;
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
@@ -21,6 +20,7 @@ use windows::{
     },
     core::{Error, PCWSTR},
 };
+use xcap::Monitor;
 
 use super::{CaptureError, CaptureSource, Frame};
 
@@ -69,7 +69,7 @@ impl WindowsCapture {
             .get(index)
             .ok_or(CaptureError::Unavailable("monitor not found"))?;
         let image = monitor
-            .capture()
+            .capture_image()
             .map_err(|error| CaptureError::Failed(error.to_string()))?;
         let gray = image
             .as_raw()
