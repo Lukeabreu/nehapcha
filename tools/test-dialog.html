@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nehapcha — diálogo de teste</title>
+  <!--
+    Manual check only. Open this file locally in a browser on the monitor the detector watches
+    (screen capture of monitor 0, or window capture with this page's title). The dialog uses the
+    detector's own anchor from assets/daeva-anchor.png at its native size and places it where the
+    built-in geometry expects it: dialog [-45,-4,250,270], input [55,149], confirm [80,244]
+    relative to the anchor. Nothing here comes from the game.
+  -->
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #0b0d10;
+      color: #f3f6fa;
+      font: 14px/1.5 system-ui, sans-serif;
+    }
+    .controls {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      max-width: 40vw;
+    }
+    button { min-height: 32px; padding: 4px 12px; }
+    :focus-visible { outline: 2px solid #67e8f9; outline-offset: 2px; }
+    .dialog {
+      position: relative;
+      width: 250px;
+      height: 270px;
+      background: #1b1f27;
+      border: 1px solid #3a4250;
+    }
+    .dialog[hidden] { display: none; }
+    .anchor { position: absolute; left: 45px; top: 4px; width: 160px; height: 48px; image-rendering: pixelated; }
+    .answer { position: absolute; left: 40px; top: 141px; width: 120px; height: 24px; box-sizing: border-box; }
+    .confirm { position: absolute; left: 85px; top: 236px; width: 80px; height: 24px; }
+    #log { margin: 0; color: #a7b0be; }
+  </style>
+</head>
+<body>
+  <div class="controls">
+    <button type="button" id="toggle" aria-pressed="false">Mostrar diálogo (Alt+D)</button>
+    <p id="log" role="status">Diálogo oculto.</p>
+  </div>
+
+  <div class="dialog" id="dialog" role="dialog" aria-labelledby="dialog-title" hidden>
+    <img class="anchor" src="../assets/daeva-anchor.png" alt="" />
+    <span id="dialog-title" hidden>Diálogo de teste</span>
+    <label>
+      <span hidden>Resposta</span>
+      <input class="answer" id="answer" type="text" autocomplete="off" aria-label="Resposta" />
+    </label>
+    <button class="confirm" type="button" id="confirm">OK</button>
+  </div>
+
+  <script>
+    const dialog = document.getElementById("dialog");
+    const toggle = document.getElementById("toggle");
+    const answer = document.getElementById("answer");
+    const log = document.getElementById("log");
+
+    function setVisible(visible) {
+      dialog.hidden = !visible;
+      toggle.setAttribute("aria-pressed", String(visible));
+      toggle.textContent = visible ? "Ocultar diálogo (Alt+D)" : "Mostrar diálogo (Alt+D)";
+      log.textContent = visible ? "Diálogo visível." : "Diálogo oculto.";
+      if (visible) answer.focus();
+    }
+
+    function confirmAnswer() {
+      log.textContent = `Confirmado com ${answer.value.length} caractere(s).`;
+      answer.value = "";
+      setVisible(false);
+    }
+
+    toggle.addEventListener("click", () => setVisible(dialog.hidden));
+    document.getElementById("confirm").addEventListener("click", confirmAnswer);
+    answer.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") confirmAnswer();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.altKey && event.key.toLowerCase() === "d") setVisible(dialog.hidden);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+use std::fmt;
+
+#[cfg(windows)]
+pub mod windows;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub gray: Vec<u8>,
+    pub captured_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureError {
+    Unavailable(&'static str),
+    Failed(String),
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(message) => write!(f, "capture unavailable: {message}"),
+            Self::Failed(message) => write!(f, "capture failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+pub trait CaptureSource {
+    fn grab(&mut self) -> Result<Frame, CaptureError>;
+    fn reset(&mut self) -> Result<(), CaptureError>;
+}

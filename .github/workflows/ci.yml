@@ -1,0 +1,275 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Runs on main build the installer a release publishes, so a newer push must not cancel one midway.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: "22"
+  PNPM_VERSION: "10.33.0"
+
+jobs:
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Versions agree
+        run: node .github/scripts/check-versions.mjs
+      - run: pnpm check
+      - run: pnpm test
+      - run: pnpm build
+
+  sidecar:
+    name: WhatsApp sidecar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: sidecars/whatsapp/package-lock.json
+      - run: npm --prefix sidecars/whatsapp ci
+      - run: npm --prefix sidecars/whatsapp run typecheck
+      - run: npm --prefix sidecars/whatsapp run build
+
+  windows:
+    name: Windows app
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      OPENCV_VERSION: "5.1.0"
+      # Must match OPENCV_VERSION: the opencv-<version>-windows.exe asset of the OpenCV release.
+      OPENCV_SHA256: 7f3365154dcc3543eb75855e9dd1e144e94c7f666be16ed2e563faa5d93b0b7b
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache OpenCV
+        id: opencv-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/opencv
+          key: opencv-${{ env.OPENCV_VERSION }}-windows-x64
+
+      # The official package is pinned by checksum. Only the headers, the release import library
+      # and its DLL are kept; the sources and debug builds are not needed.
+      - name: Fetch OpenCV
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        run: |
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          archive="$tmp/opencv-setup.exe"
+          world="opencv_world${OPENCV_VERSION//./}"
+          curl -sSfL -o "$archive" "https://github.com/opencv/opencv/releases/download/${OPENCV_VERSION}/opencv-${OPENCV_VERSION}-windows.exe"
+          actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+          if [ "$actual" != "$OPENCV_SHA256" ]; then
+            echo "::error::OpenCV archive checksum mismatch: $actual"
+            exit 1
+          fi
+          7z x -y -o"$tmp/opencv" "$archive" \
+            opencv/build/include \
+            "opencv/build/x64/vc16/lib/$world.lib" \
+            "opencv/build/x64/vc16/bin/$world.dll" > /dev/null
+          rm "$archive"
+
+      # The opencv crate generates its bindings with libclang, which the runner image ships with LLVM.
+      - name: Configure OpenCV and LLVM
+        run: |
+          root="$(cygpath -u "$RUNNER_TEMP")/opencv/opencv/build"
+          world="opencv_world${OPENCV_VERSION//./}"
+          dll="$root/x64/vc16/bin/$world.dll"
+          ls "$root/x64/vc16/lib/$world.lib" "$dll" "$root/include/opencv2/core.hpp"
+          llvm="/c/Program Files/LLVM/bin"
+          if [ ! -f "$llvm/libclang.dll" ]; then
+            choco install llvm -y --no-progress
+          fi
+          ls "$llvm/libclang.dll"
+          {
+            echo "OPENCV_INCLUDE_PATHS=$(cygpath -w "$root/include")"
+            echo "OPENCV_LINK_PATHS=$(cygpath -w "$root/x64/vc16/lib")"
+            echo "OPENCV_LINK_LIBS=$world"
+            echo "OPENCV_DLL=$(cygpath -w "$dll")"
+            echo "LIBCLANG_PATH=$(cygpath -w "$llvm")"
+          } >> "$GITHUB_ENV"
+          # The test binaries load the OpenCV DLL from PATH.
+          cygpath -w "$root/x64/vc16/bin" >> "$GITHUB_PATH"
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      # Pull requests never build the installer, so the updater key never reaches them.
+      - name: Check the signing key
+        if: github.event_name != 'pull_request'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set; the installer cannot be signed for the updater."
+            exit 1
+          fi
+
+      - name: Package the WhatsApp sidecar
+        if: github.event_name != 'pull_request'
+        run: |
+          pnpm run sidecar:package
+          sidecar=src-tauri/binaries/whatsapp-sidecar-x86_64-pc-windows-msvc.exe
+          # Without --auth-dir the bundled script prints its usage and exits with 2; a bare node.exe would not.
+          set +e
+          "$sidecar" > /dev/null 2> "$RUNNER_TEMP/sidecar.err"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/sidecar.err"
+          if [ "$code" != 2 ] || ! grep -q "usage: whatsapp-sidecar" "$RUNNER_TEMP/sidecar.err"; then
+            echo "::error::the packaged sidecar did not run its bundled script (exit code $code)"
+            exit 1
+          fi
+
+      - name: Bundle the installer
+        if: github.event_name != 'pull_request'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          dlls="$RUNNER_TEMP/tauri.dlls.conf.json"
+          node .github/scripts/windows-dlls-config.mjs "$dlls"
+          pnpm exec tauri build --ci --bundles nsis \
+            --config src-tauri/tauri.bundle.conf.json \
+            --config "$dlls" \
+            -- --locked
+
+      - name: Check the installer contents
+        if: github.event_name != 'pull_request'
+        run: |
+          installer="$(ls src-tauri/target/release/bundle/nsis/*-setup.exe)"
+          ls "$installer.sig"
+          7z l "$installer" > "$RUNNER_TEMP/installer.txt"
+          for file in nehapcha.exe whatsapp-sidecar.exe "opencv_world${OPENCV_VERSION//./}.dll" \
+            concrt140.dll msvcp140.dll vcruntime140.dll vcruntime140_1.dll; do
+            if ! grep -qi "$file" "$RUNNER_TEMP/installer.txt"; then
+              cat "$RUNNER_TEMP/installer.txt"
+              echo "::error::$file is missing from the installer"
+              exit 1
+            fi
+          done
+          unpacked="$(cygpath -u "$RUNNER_TEMP")/unpacked"
+          7z x -y -o"$unpacked" "$installer" > /dev/null
+          exe="$(find "$unpacked" -iname nehapcha.exe | head -n 1)"
+          echo "APP_EXE=$(cygpath -w "$exe")" >> "$GITHUB_ENV"
+
+      - name: Start the unpacked app
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: .github/scripts/windows-smoke.ps1 -Executable $env:APP_EXE
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: nehapcha-windows-x64
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/nsis/*-setup.exe.sig
+          if-no-files-found: error
+          retention-days: 14
+
+  # Opens or updates the release pull request; merging it creates the tag and a draft release.
+  # The draft is published by the job below once the installer is attached, so the updater never
+  # sees a release without its latest.json.
+  release-please:
+    name: Release PR
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # Runs in this workflow because a release created with GITHUB_TOKEN does not start other workflows.
+  publish:
+    name: Publish release
+    needs: [release-please, frontend, sidecar, windows]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: nehapcha-windows-x64
+          path: installer
+      - name: Attach the installer and publish
+        run: |
+          version="${TAG#v}"
+          node .github/scripts/check-versions.mjs "$version"
+          installer="installer/Nehapcha_${version}_x64-setup.exe"
+          ls "$installer" "$installer.sig"
+          gh release upload "$TAG" "$installer" "$installer.sig" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          .github/scripts/updater-manifest.sh "$TAG" "$GITHUB_REPOSITORY" \
+            "$installer" "$installer.sig" notes.md > latest.json
+          cat latest.json
+          gh release upload "$TAG" latest.json --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

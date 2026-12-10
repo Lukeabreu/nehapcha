@@ -1,0 +1,9 @@
+{
+  "pc_id": "pc-test-stable-id",
+  "devices": {
+    "phone-1": {
+      "token_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "push_topic": "neha-0123456789abcdef0123456789abcdef"
+    }
+  }
+}

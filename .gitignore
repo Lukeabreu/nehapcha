@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+target/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/
+sidecars/whatsapp/dist/
+coverage/
+.superpowers/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+*.key
+*.pem

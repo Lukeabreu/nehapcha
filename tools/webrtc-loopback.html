@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>nehapcha WebRTC loopback harness</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 1.5rem; max-width: 60rem; color: #111; }
+  label { display: block; margin: .4rem 0; }
+  textarea, input { font: 13px ui-monospace, monospace; width: 100%; box-sizing: border-box; }
+  canvas { border: 1px solid #666; background: #222; }
+  #metrics td { padding: .15rem .8rem .15rem 0; font-variant-numeric: tabular-nums; }
+  #log { height: 12rem; overflow: auto; background: #f4f4f4; font: 12px ui-monospace, monospace; padding: .5rem; white-space: pre-wrap; }
+  button { margin: .3rem .3rem .3rem 0; }
+</style>
+</head>
+<body>
+<h1>WebRTC loopback harness</h1>
+<p>Test tool only: pairs or authenticates against <code>examples/mobile_loopback</code>, answers the desktop offer and measures the stream. Not part of the app.</p>
+<label>QR payload (JSON printed by the example)
+  <textarea id="qr" rows="3"></textarea></label>
+<label>Device id <input id="device" value="harness-1"></label>
+<label>Auth token (filled after pairing; reused on reconnect) <input id="token"></label>
+<button id="pair">Pair</button><button id="auth">Auth</button><button id="ready">Send webrtc_ready</button>
+<button id="toggle">macro_toggle</button><button id="click">click center</button>
+<div><canvas id="view" width="250" height="270"></canvas></div>
+<table id="metrics">
+  <tr><td>State</td><td id="m-state">idle</td></tr>
+  <tr><td>Time to first frame</td><td id="m-first">-</td></tr>
+  <tr><td>Frames received</td><td id="m-count">0</td></tr>
+  <tr><td>JPEG age last / p50 / p95 / p99 (ms)</td><td id="m-age">-</td></tr>
+  <tr><td>Control RTT last / p50 / p95 (ms)</td><td id="m-rtt">-</td></tr>
+  <tr><td>Captcha</td><td id="m-captcha">-</td></tr>
+</table>
+<div id="log"></div>
+<script>
+"use strict";
+const HEADER = 18;
+const $ = (id) => document.getElementById(id);
+const log = (text) => { const el = $("log"); el.textContent += `${new Date().toISOString().slice(11, 23)} ${text}\n`; el.scrollTop = el.scrollHeight; };
+const percentile = (values, p) => { if (!values.length) return "-"; const s = [...values].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))].toFixed(0); };
+
+let ws = null, pc = null, pcSession = null, control = null, readyAt = 0, firstFrame = null;
+let captcha = null, lastShown = 0, pendingFrame = null, frames = 0;
+const ages = [], rtts = [];
+let pingTimer = null;
+
+function qr() { return JSON.parse($("qr").value); }
+
+function openSocket(first) {
+  const payload = qr();
+  ws = new WebSocket(payload.url);
+  ws.onopen = () => ws.send(JSON.stringify(first(payload)));
+  ws.onclose = () => { $("m-state").textContent = "ws closed"; closePeer(); };
+  ws.onmessage = (event) => onSignal(JSON.parse(event.data));
+}
+
+function onSignal(message) {
+  switch (message.type) {
+    case "paired": $("token").value = message.auth_token; log("paired; token saved"); break;
+    case "ready":
+      log(`ready features=${JSON.stringify(message.features)}`);
+      if (!(message.features || []).includes("webrtc")) { log("desktop needs an update: no webrtc feature"); return; }
+      sendReady(); break;
+    case "error": log(`error ${message.status}`); break;
+    case "webrtc_offer": onOffer(message); break;
+    case "webrtc_ice":
+      if (message.pc_session !== pcSession || !pc) return;
+      pc.addIceCandidate(message.candidate ?? undefined).catch((e) => log(`ice: ${e}`));
+      break;
+    case "webrtc_error": log(`webrtc_error ${message.reason} (pc ${message.pc_session})`); break;
+    case "result": log(`ws result ${message.status}`); break;
+    default: log(`ws ${message.type}`);
+  }
+}
+
+function sendReady() {
+  readyAt = performance.now(); firstFrame = null;
+  ws.send(JSON.stringify({ type: "webrtc_ready", v: 1, caps: { binary_dc: true } }));
+  $("m-state").textContent = "waiting offer";
+}
+
+function closePeer() {
+  clearInterval(pingTimer);
+  if (pc) pc.close();
+  pc = null; control = null;
+}
+
+async function onOffer(message) {
+  if (message.ice_restart && pc && message.pc_session === pcSession) {
+    log("ice restart offer");
+    await pc.setRemoteDescription({ type: "offer", sdp: message.sdp });
+  } else {
+    closePeer();
+    pcSession = message.pc_session; captcha = null; lastShown = 0; pendingFrame = null;
+    pc = new RTCPeerConnection({ iceServers: [] });
+    pc.onicecandidate = (event) => ws.send(JSON.stringify({ type: "webrtc_ice", v: 1, pc_session: pcSession, candidate: event.candidate ? event.candidate.toJSON() : null }));
+    pc.onconnectionstatechange = () => { $("m-state").textContent = `pc ${pcSession} ${pc.connectionState}`; };
+    pc.ondatachannel = (event) => setupChannel(event.channel);
+    await pc.setRemoteDescription({ type: "offer", sdp: message.sdp });
+  }
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  ws.send(JSON.stringify({ type: "webrtc_answer", v: 1, pc_session: pcSession, sdp: answer.sdp }));
+}
+
+function setupChannel(channel) {
+  log(`channel ${channel.label} ordered=${channel.ordered} maxRetransmits=${channel.maxRetransmits}`);
+  if (channel.label === "control") {
+    control = channel;
+    channel.onopen = () => { pingTimer = setInterval(() => sendControl({ type: "ping", t: performance.now() }), 1000); };
+    channel.onmessage = (event) => onControl(JSON.parse(event.data));
+  } else if (channel.label === "frames") {
+    channel.binaryType = "arraybuffer";
+    channel.onmessage = (event) => onFrame(event.data);
+  }
+}
+
+function sendControl(message) {
+  if (!control || control.readyState !== "open") { log("control not open: command not sent"); return; }
+  control.send(JSON.stringify(message));
+}
+
+function onControl(message) {
+  if (message.type === "pong") {
+    rtts.push(performance.now() - message.t); if (rtts.length > 500) rtts.shift();
+    $("m-rtt").textContent = `${rtts[rtts.length - 1].toFixed(1)} / ${percentile(rtts, .5)} / ${percentile(rtts, .95)}`;
+    return;
+  }
+  if (message.type === "captcha" && message.event === "appeared") {
+    captcha = message; lastShown = 0;
+    $("m-captcha").textContent = `session ${message.session_id} from frame ${message.frame_id}`;
+    if (pendingFrame) { const frame = pendingFrame; pendingFrame = null; show(frame); }
+  } else if (message.type === "captcha" && message.event === "gone") {
+    clearImage("gone (control)");
+  } else if (message.type !== "state") {
+    log(`control ${JSON.stringify(message)}`);
+  }
+}
+
+function clearImage(reason) {
+  captcha = null; lastShown = 0;
+  $("view").getContext("2d").clearRect(0, 0, 250, 270);
+  $("m-captcha").textContent = reason;
+}
+
+function onFrame(buffer) {
+  if (buffer.byteLength < HEADER) return;
+  const view = new DataView(buffer);
+  const frame = {
+    kind: view.getUint8(0), width: view.getUint16(2), height: view.getUint16(4),
+    frameId: view.getUint32(6), captured: Number(view.getBigUint64(10)), jpeg: buffer.slice(HEADER),
+  };
+  if (frame.kind === 3) { if (captcha && frame.frameId >= captcha.frame_id) clearImage("gone (frames)"); return; }
+  if ((frame.kind !== 1 && frame.kind !== 2) || frame.jpeg.byteLength === 0) return;
+  if (!captcha) { pendingFrame = frame; return; }
+  show(frame);
+}
+
+async function show(frame) {
+  if (frame.frameId < captcha.frame_id || frame.frameId <= lastShown) return;
+  lastShown = frame.frameId; frames += 1;
+  if (firstFrame === null) { firstFrame = performance.now() - readyAt; $("m-first").textContent = `${firstFrame.toFixed(0)} ms after webrtc_ready`; }
+  ages.push(Date.now() - frame.captured); if (ages.length > 1000) ages.shift();
+  $("m-count").textContent = frames;
+  $("m-age").textContent = `${ages[ages.length - 1]} / ${percentile(ages, .5)} / ${percentile(ages, .95)} / ${percentile(ages, .99)}`;
+  const bitmap = await createImageBitmap(new Blob([frame.jpeg], { type: "image/jpeg" }));
+  const canvas = $("view"); canvas.width = frame.width; canvas.height = frame.height;
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+}
+
+$("pair").onclick = () => openSocket((p) => ({ type: "pair", v: 1, pc_id: p.pc_id, device_id: $("device").value, device_name: "harness", pairing_token: p.pairing_token }));
+$("auth").onclick = () => openSocket((p) => ({ type: "auth", v: 1, pc_id: p.pc_id, device_id: $("device").value, token: $("token").value }));
+$("ready").onclick = () => ws && sendReady();
+$("toggle").onclick = () => sendControl({ type: "macro_toggle" });
+$("click").onclick = () => captcha && sendControl({ type: "click", session_id: captcha.session_id, frame_id: lastShown, x: 0.5, y: 0.5 });
+</script>
+</body>
+</html>

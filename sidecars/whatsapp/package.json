@@ -1,0 +1,24 @@
+{
+  "name": "nehapcha-whatsapp-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WhatsApp sidecar (Baileys) speaking JSON Lines over stdio",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/package.mjs"
+  },
+  "dependencies": {
+    "baileys": "7.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
+    "postject": "1.0.0-alpha.6",
+    "typescript": "7.0.2"
+  }
+}

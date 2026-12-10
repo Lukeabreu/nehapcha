@@ -1,0 +1,11 @@
+interval_ms = 250
+capture = "window"
+window_title = "AION2"
+stream_fps = 12
+macro_hotkey = "f13"
+sound_file = "alert.wav"
+sound_repeat_s = 5
+push_enabled = true
+push_server = "https://ntfy.sh"
+profiles = ["daeva"]
+update_repo = "Lukeabreu/neha-captcha"

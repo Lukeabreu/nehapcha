@@ -1,0 +1,20 @@
+:root {
+  --background: #0F1115;
+  --card: #171B22;
+  --foreground: #F3F6FA;
+  --muted-foreground: #A7B0BE;
+  --primary: #7C3AED;
+  --focus: #67E8F9;
+  --border: #303947;
+  --danger: #FB7185;
+
+  --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --target-min: 24px;
+}
