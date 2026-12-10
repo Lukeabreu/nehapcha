@@ -25,25 +25,71 @@ use windows::{
 };
 use xcap::Monitor;
 
-use super::{CaptureError, CaptureSource, Frame};
+use super::{CaptureError, CaptureSource, Frame, MonitorInfo};
 
 static DPI_AWARENESS: Once = Once::new();
 
 enum WindowsSource {
-    Monitor(usize),
+    /// A monitor's device name, or the primary monitor.
+    Monitor(Option<String>),
     Window(String),
 }
 
 pub struct WindowsCapture {
     source: WindowsSource,
     window: Option<HWND>,
+    monitor_fallback: bool,
+}
+
+/// Every monitor, primary first.
+pub fn list_monitors() -> Result<Vec<MonitorInfo>, CaptureError> {
+    let monitors = Monitor::all().map_err(|error| CaptureError::Failed(error.to_string()))?;
+    let mut listed: Vec<MonitorInfo> = monitors
+        .iter()
+        .filter_map(|monitor| {
+            let name = monitor.name().ok()?;
+            Some(MonitorInfo {
+                label: monitor
+                    .friendly_name()
+                    .ok()
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or_else(|| name.clone()),
+                name,
+                width: monitor.width().ok()?,
+                height: monitor.height().ok()?,
+                primary: monitor.is_primary().unwrap_or(false),
+            })
+        })
+        .collect();
+    listed.sort_by_key(|monitor| !monitor.primary);
+    Ok(listed)
+}
+
+/// The monitor named `name`, or the primary one when it is not connected; the flag says the
+/// primary stands in for a monitor that is gone.
+fn choose_monitor(name: Option<&str>) -> Result<(Monitor, bool), CaptureError> {
+    let monitors = Monitor::all().map_err(|error| CaptureError::Failed(error.to_string()))?;
+    if let Some(name) = name
+        && let Some(found) = monitors
+            .iter()
+            .find(|monitor| monitor.name().is_ok_and(|candidate| candidate == name))
+    {
+        return Ok((found.clone(), false));
+    }
+    let primary = monitors
+        .iter()
+        .find(|monitor| monitor.is_primary().unwrap_or(false))
+        .or_else(|| monitors.first())
+        .ok_or(CaptureError::Unavailable("monitor not found"))?;
+    Ok((primary.clone(), name.is_some()))
 }
 
 impl WindowsCapture {
-    pub fn monitor(index: usize) -> Self {
+    pub fn monitor(name: Option<String>) -> Self {
         Self {
-            source: WindowsSource::Monitor(index),
+            source: WindowsSource::Monitor(name),
             window: None,
+            monitor_fallback: false,
         }
     }
 
@@ -51,6 +97,7 @@ impl WindowsCapture {
         Self {
             source: WindowsSource::Window(title.into()),
             window: None,
+            monitor_fallback: false,
         }
     }
 
@@ -96,11 +143,7 @@ impl WindowsCapture {
             .ok_or(CaptureError::Unavailable("window not found"))
     }
 
-    fn capture_monitor(index: usize) -> Result<Frame, CaptureError> {
-        let monitors = Monitor::all().map_err(|error| CaptureError::Failed(error.to_string()))?;
-        let monitor = monitors
-            .get(index)
-            .ok_or(CaptureError::Unavailable("monitor not found"))?;
+    fn capture_monitor(monitor: &Monitor) -> Result<Frame, CaptureError> {
         let image = monitor
             .capture_image()
             .map_err(|error| CaptureError::Failed(error.to_string()))?;
@@ -214,7 +257,11 @@ impl CaptureSource for WindowsCapture {
     fn grab(&mut self) -> Result<Frame, CaptureError> {
         Self::initialize_dpi();
         match &self.source {
-            WindowsSource::Monitor(index) => Self::capture_monitor(*index),
+            WindowsSource::Monitor(name) => {
+                let (monitor, fallback) = choose_monitor(name.as_deref())?;
+                self.monitor_fallback = fallback;
+                Self::capture_monitor(&monitor)
+            }
             WindowsSource::Window(title) => {
                 let window = match self.window {
                     Some(window) => window,
@@ -231,14 +278,14 @@ impl CaptureSource for WindowsCapture {
 
     fn reset(&mut self) -> Result<(), CaptureError> {
         self.window = None;
-        if let WindowsSource::Monitor(index) = &self.source {
-            let monitors =
-                Monitor::all().map_err(|error| CaptureError::Failed(error.to_string()))?;
-            if monitors.get(*index).is_none() {
-                return Err(CaptureError::Unavailable("monitor not found"));
-            }
+        if let WindowsSource::Monitor(name) = &self.source {
+            choose_monitor(name.as_deref())?;
         }
         Ok(())
+    }
+
+    fn monitor_fallback(&self) -> bool {
+        self.monitor_fallback
     }
 }
 

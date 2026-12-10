@@ -34,6 +34,7 @@ pub fn run() {
             commands::settings_update,
             commands::sound_test,
             commands::sound_stop,
+            commands::capture_monitors,
             commands::detector_status,
             commands::detector_start,
             commands::detector_stop,

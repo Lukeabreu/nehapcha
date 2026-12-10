@@ -141,6 +141,10 @@ impl Watcher {
     }
 
     /// The frame grabbed by the last successful `tick`.
+    pub fn monitor_fallback(&self) -> bool {
+        self.capture.monitor_fallback()
+    }
+
     pub fn last_frame(&self) -> Option<&Frame> {
         self.last_frame.as_ref()
     }

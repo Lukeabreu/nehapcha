@@ -49,6 +49,8 @@ export interface DetectorStatus {
   captchaPresent: boolean;
   sessionId: number | null;
   lastError: string | null;
+  /** The configured monitor is gone and the primary one is captured instead. */
+  monitorFallback: boolean;
 }
 
 export interface CaptchaEventView {
@@ -119,8 +121,17 @@ export type WhatsAppEventView =
 export interface SettingsView {
   locale: Locale;
   sound: { enabled: boolean; volume: number; repeatSeconds: number };
-  capture: { mode: CaptureMode; windowTitle: string; intervalMs: number };
+  /** `monitor` is a name from `listMonitors`; `null` is the Windows primary monitor. */
+  capture: { mode: CaptureMode; windowTitle: string; intervalMs: number; monitor: string | null };
   streamFps: number;
+}
+
+export interface MonitorInfo {
+  name: string;
+  label: string;
+  width: number;
+  height: number;
+  primary: boolean;
 }
 
 export interface AppSnapshot {
@@ -144,6 +155,7 @@ export const updateSettings = (settings: SettingsView) => invoke<SettingsView>("
 export const testSound = () => invoke<void>("sound_test");
 export const stopSound = () => invoke<void>("sound_stop");
 
+export const listMonitors = () => invoke<MonitorInfo[]>("capture_monitors");
 export const getDetectorStatus = () => invoke<DetectorStatus>("detector_status");
 export const startDetector = () => invoke<DetectorStatus>("detector_start");
 export const stopDetector = () => invoke<DetectorStatus>("detector_stop");

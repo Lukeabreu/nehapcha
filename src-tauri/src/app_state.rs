@@ -16,9 +16,12 @@ use tokio::sync::mpsc;
 use crate::{
     audio::player::{AlertAudio, RodioAudio},
     captcha::session::{CaptchaEvent, CaptchaEventKind, FrameIds, SessionIds},
+    capture::MonitorInfo,
     config::{
         self, AppConfig, CaptureMode, Locale,
-        model::{MAX_STREAM_FPS, MAX_VOLUME, MIN_INTERVAL_MS, is_valid_hotkey},
+        model::{
+            MAX_MONITOR_NAME_CHARS, MAX_STREAM_FPS, MAX_VOLUME, MIN_INTERVAL_MS, is_valid_hotkey,
+        },
     },
     hotkey::HotkeyListener,
     input::model::InputBackend,
@@ -69,6 +72,8 @@ pub struct DetectorStatus {
     pub captcha_present: bool,
     pub session_id: Option<u64>,
     pub last_error: Option<String>,
+    /// The configured monitor is gone and the primary one is captured instead.
+    pub monitor_fallback: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,6 +244,8 @@ pub struct CaptureSettings {
     pub mode: CaptureMode,
     pub window_title: String,
     pub interval_ms: u64,
+    /// A monitor name from `capture_monitors`; `None` is the Windows primary monitor.
+    pub monitor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +496,7 @@ impl AppState {
                         captcha_present: false,
                         session_id: None,
                         last_error: None,
+                        monitor_fallback: false,
                     },
                 }),
                 session_ids: SessionIds::starting_after(now_ms()),
@@ -629,6 +637,9 @@ impl AppState {
                     slot.status.last_error = Some(error.clone())
                 }
                 MonitorMessage::CaptureRecovered => slot.status.last_error = None,
+                MonitorMessage::MonitorFallback(fallback) => {
+                    slot.status.monitor_fallback = *fallback
+                }
                 MonitorMessage::MobileFailed(error) => {
                     *lock(&self.inner.mobile_error) = Some(error.clone());
                 }
@@ -636,6 +647,7 @@ impl AppState {
                     slot.status.running = false;
                     slot.status.captcha_present = false;
                     slot.status.session_id = None;
+                    slot.status.monitor_fallback = false;
                     if error.is_some() {
                         slot.status.last_error = error.clone();
                     }
@@ -762,6 +774,7 @@ impl AppState {
                 mode: config.capture.mode,
                 window_title: config.capture.window_title,
                 interval_ms: config.capture.interval_ms,
+                monitor: config.capture.monitor,
             },
             stream_fps: config.mobile.stream_fps,
         }
@@ -787,6 +800,18 @@ impl AppState {
         if settings.capture.mode == CaptureMode::Window && title.is_empty() {
             return Err("window capture needs a window title".to_owned());
         }
+        let monitor = settings
+            .capture
+            .monitor
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        if monitor.as_deref().is_some_and(|name| {
+            name.contains('\0') || name.chars().count() > MAX_MONITOR_NAME_CHARS
+        }) {
+            return Err("the monitor is not valid".to_owned());
+        }
         let previous = self.config();
         let updated = self.update_config(|config| {
             config.locale = settings.locale;
@@ -796,6 +821,7 @@ impl AppState {
             config.capture.mode = settings.capture.mode;
             config.capture.window_title = title.clone();
             config.capture.interval_ms = settings.capture.interval_ms;
+            config.capture.monitor = monitor.clone();
             config.mobile.stream_fps = settings.stream_fps;
         })?;
         if previous.audio != updated.audio {
@@ -867,6 +893,11 @@ impl AppState {
 
     // -- detector -------------------------------------------------------------------------------
 
+    /// Blocking: Windows enumerates the monitors.
+    pub fn monitors(&self) -> CommandResult<Vec<MonitorInfo>> {
+        crate::capture::list_monitors().map_err(|error| error.to_string())
+    }
+
     pub fn detector_status(&self) -> DetectorStatus {
         lock(&self.inner.detector).status.clone()
     }
@@ -884,6 +915,7 @@ impl AppState {
                 MonitorSettings {
                     mode: config.capture.mode,
                     window_title: config.capture.window_title.clone(),
+                    monitor: config.capture.monitor.clone(),
                     interval_ms: config.capture.interval_ms,
                     stream_fps: config.mobile.stream_fps,
                     host_name: self.inner.host_name.clone(),
@@ -899,6 +931,7 @@ impl AppState {
                 captcha_present: false,
                 session_id: None,
                 last_error: None,
+                monitor_fallback: false,
             };
             slot.status.clone()
         };
@@ -913,6 +946,7 @@ impl AppState {
             slot.status.running = false;
             slot.status.captcha_present = false;
             slot.status.session_id = None;
+            slot.status.monitor_fallback = false;
             slot.monitor.take()
         };
         if let Some(monitor) = monitor {

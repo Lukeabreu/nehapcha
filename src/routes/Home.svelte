@@ -26,6 +26,7 @@
         <dd>{t($detector?.captchaPresent ? "home.captchaPresent" : "home.captchaAbsent", locale)}</dd>
       </div>
     </dl>
+    {#if $detector?.monitorFallback}<p class="hint" role="status">{t("home.monitorFallback", locale)}</p>{/if}
     {#if $detector?.lastError}<p class="error" role="status">{$detector.lastError}</p>{/if}
     <div class="row">
       {#if $detector?.running}

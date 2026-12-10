@@ -8,6 +8,7 @@ use crate::{
         AppSnapshot, AppState, DetectorStatus, HealthView, MacroSnapshot, MacroStatePayload,
         MobileView, NotificationsView, PairingView, SettingsView,
     },
+    capture::MonitorInfo,
     macro_engine::model::MacroDefinition,
     mobile::server::MacroCommand,
 };
@@ -40,6 +41,14 @@ pub fn sound_test(state: State<'_, AppState>) -> Answer<()> {
 #[tauri::command]
 pub fn sound_stop(state: State<'_, AppState>) -> Answer<()> {
     state.stop_sound()
+}
+
+#[tauri::command]
+pub async fn capture_monitors(state: State<'_, AppState>) -> Answer<Vec<MonitorInfo>> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.monitors())
+        .await
+        .map_err(|_| "the monitors could not be listed".to_owned())?
 }
 
 #[tauri::command]

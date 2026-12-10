@@ -6,6 +6,7 @@ pub const MIN_INTERVAL_MS: u64 = 50;
 pub const MIN_STREAM_FPS: u32 = 0;
 pub const MAX_STREAM_FPS: u32 = 30;
 pub const MAX_VOLUME: u32 = 100;
+pub const MAX_MONITOR_NAME_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +30,9 @@ pub struct CaptureConfig {
     pub interval_ms: u64,
     pub mode: CaptureMode,
     pub window_title: String,
+    /// The monitor's device name; `None` means the Windows primary monitor.
+    #[serde(default)]
+    pub monitor: Option<String>,
 }
 
 impl Default for CaptureConfig {
@@ -37,6 +41,7 @@ impl Default for CaptureConfig {
             interval_ms: 500,
             mode: CaptureMode::Screen,
             window_title: String::new(),
+            monitor: None,
         }
     }
 }

@@ -28,6 +28,8 @@ const ANCHOR_PNG: &[u8] = include_bytes!("../../assets/daeva-anchor.png");
 pub struct MonitorSettings {
     pub mode: CaptureMode,
     pub window_title: String,
+    /// The monitor's device name; `None` captures the primary monitor.
+    pub monitor: Option<String>,
     pub interval_ms: u64,
     pub stream_fps: u32,
     pub host_name: String,
@@ -40,6 +42,8 @@ pub enum MonitorMessage {
     Event(CaptchaEvent),
     CaptureFailed(String),
     CaptureRecovered,
+    /// Whether the primary monitor stands in for a configured monitor that is gone.
+    MonitorFallback(bool),
     MobileFailed(String),
     Stopped(Option<String>),
 }
@@ -124,8 +128,14 @@ fn run(
     let frame_ids = settings.frame_ids.clone();
     let mut active = false;
     let mut failure: Option<String> = None;
+    let mut fallback = false;
     loop {
-        match watcher.tick(now_ms()) {
+        let ticked = watcher.tick(now_ms());
+        if watcher.monitor_fallback() != fallback {
+            fallback = !fallback;
+            out(MonitorMessage::MonitorFallback(fallback));
+        }
+        match ticked {
             Ok(events) => {
                 if failure.take().is_some() {
                     out(MonitorMessage::CaptureRecovered);
@@ -190,7 +200,7 @@ fn run(
 fn make_capture(settings: &MonitorSettings) -> Result<Box<dyn CaptureSource>, String> {
     use crate::capture::windows::WindowsCapture;
     Ok(match settings.mode {
-        CaptureMode::Screen => Box::new(WindowsCapture::monitor(0)),
+        CaptureMode::Screen => Box::new(WindowsCapture::monitor(settings.monitor.clone())),
         CaptureMode::Window => {
             if settings.window_title.trim().is_empty() {
                 return Err("window capture needs a window title".to_owned());

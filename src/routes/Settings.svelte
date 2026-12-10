@@ -4,7 +4,7 @@
   import { createPending } from "../lib/pending.svelte";
   import { audioError } from "../lib/stores/runtime";
   import { updater } from "../lib/updater.svelte";
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
 
   let {
     locale,
@@ -33,6 +33,17 @@
     const saved = await pending.run("save", () => api.updateSettings($state.snapshot(draft)));
     if (saved) onSaved(saved);
   }
+
+  let monitors = $state<api.MonitorInfo[] | null>(null);
+  onMount(async () => {
+    monitors = (await pending.run("monitors", api.listMonitors)) ?? null;
+  });
+  const savedMonitorMissing = $derived(
+    !!settings.capture.monitor && !!monitors && !monitors.some((monitor) => monitor.name === settings.capture.monitor)
+  );
+  const monitorLabel = (monitor: api.MonitorInfo) =>
+    `${monitor.label} — ${monitor.width}×${monitor.height}` +
+    (monitor.primary ? ` (${t("settings.monitorIsPrimary", locale)})` : "");
 
   let confirmingUpdate = $state(false);
   let confirmText = $state<HTMLElement>();
@@ -181,6 +192,22 @@
           <option value="window">{t("settings.captureWindow", locale)}</option>
         </select>
       </label>
+      <label class="field">
+        <span>{t("settings.monitor", locale)}</span>
+        <select bind:value={draft.capture.monitor} disabled={!monitors}
+          aria-describedby={pending.errors.monitors ? "settings-monitor-error" : undefined}>
+          <option value={null}>{t("settings.monitorPrimary", locale)}</option>
+          {#each monitors ?? [] as monitor (monitor.name)}
+            <option value={monitor.name}>{monitorLabel(monitor)}</option>
+          {/each}
+          {#if savedMonitorMissing && settings.capture.monitor}
+            <option value={settings.capture.monitor}>{settings.capture.monitor} ({t("settings.monitorMissing", locale)})</option>
+          {/if}
+        </select>
+      </label>
+      {#if pending.errors.monitors}
+        <p class="error" id="settings-monitor-error">{t("settings.monitorUnavailable", locale)}: {pending.errors.monitors}</p>
+      {/if}
       <label class="field">
         <span>{t("settings.windowTitle", locale)}</span>
         <input type="text" maxlength="256" bind:value={draft.capture.windowTitle} />

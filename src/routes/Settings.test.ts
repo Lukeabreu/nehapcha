@@ -16,7 +16,7 @@ vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
 const settings: api.SettingsView = {
   locale: "en",
   sound: { enabled: true, volume: 50, repeatSeconds: 10 },
-  capture: { mode: "screen", windowTitle: "AION2", intervalMs: 500 },
+  capture: { mode: "screen", windowTitle: "AION2", intervalMs: 500, monitor: null },
   streamFps: 5
 };
 

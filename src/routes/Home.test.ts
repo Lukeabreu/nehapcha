@@ -10,7 +10,7 @@ vi.mock("../lib/api", { spy: true });
 
 describe("Home", () => {
   beforeEach(() => {
-    detector.set({ running: true, captchaPresent: true, sessionId: 7, lastError: null });
+    detector.set({ running: true, captchaPresent: true, sessionId: 7, lastError: null, monitorFallback: false });
     lastCaptcha.set({ kind: "appeared", sessionId: 7, occurredAtMs: 1_000, expiresAtMs: 61_000 });
     macroState.set({ state: "paused", hotkeyError: null });
     mobile.set({

@@ -7,8 +7,8 @@ use std::{
 
 use super::model::{
     AppConfig, AudioConfig, CaptureConfig, CaptureMode, ConfigError, ConfigWarning, Locale,
-    MAX_STREAM_FPS, MAX_VOLUME, MIN_INTERVAL_MS, MIN_STREAM_FPS, MacroConfig, MobileConfig,
-    NotificationConfig, is_valid_hotkey, is_valid_push_server,
+    MAX_MONITOR_NAME_CHARS, MAX_STREAM_FPS, MAX_VOLUME, MIN_INTERVAL_MS, MIN_STREAM_FPS,
+    MacroConfig, MobileConfig, NotificationConfig, is_valid_hotkey, is_valid_push_server,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +119,28 @@ pub(crate) fn parse_config_table(table: &toml::Table) -> ConfigLoad {
                 Err("window_title contains a NUL byte".to_owned())
             } else {
                 Ok(raw.to_owned())
+            }
+        },
+        &mut warnings,
+    );
+
+    let monitor = resolve_field(
+        table,
+        Some("capture"),
+        "monitor",
+        &[],
+        None,
+        |value| {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| "monitor must be a string".to_owned())?;
+            if raw.trim().is_empty()
+                || raw.contains('\0')
+                || raw.chars().count() > MAX_MONITOR_NAME_CHARS
+            {
+                Err("monitor must be a monitor name".to_owned())
+            } else {
+                Ok(Some(raw.to_owned()))
             }
         },
         &mut warnings,
@@ -278,6 +300,7 @@ pub(crate) fn parse_config_table(table: &toml::Table) -> ConfigLoad {
                 interval_ms,
                 mode,
                 window_title,
+                monitor,
             },
             audio: AudioConfig {
                 enabled: sound_enabled,
