@@ -16,6 +16,8 @@ pub struct PairedDevices {
     pc_id: String,
     tokens: BTreeMap<String, String>,
     push_topics: BTreeMap<String, String>,
+    /// Device ids, longest paired first; the 64-device limit removes from the front.
+    order: Vec<String>,
 }
 
 impl PairedDevices {
@@ -35,6 +37,7 @@ impl PairedDevices {
             pc_id: new_pc_id(),
             tokens: BTreeMap::new(),
             push_topics: BTreeMap::new(),
+            order: Vec::new(),
         }
     }
 
@@ -83,11 +86,30 @@ impl PairedDevices {
         }
         push_topics.retain(|device_id, _| tokens.contains_key(device_id));
 
+        let mut known: Vec<String> = raw
+            .get("pair_order")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str())
+            .filter(|device_id| tokens.contains_key(*device_id))
+            .map(str::to_owned)
+            .collect();
+        known.dedup();
+        // Devices from a file without an order predate every recorded one.
+        let mut order: Vec<String> = tokens
+            .keys()
+            .filter(|device_id| !known.contains(device_id))
+            .cloned()
+            .collect();
+        order.extend(known);
+
         Ok(Self {
             path: path.to_path_buf(),
             pc_id: pc_id.to_owned(),
             tokens,
             push_topics,
+            order,
         })
     }
 
@@ -103,11 +125,15 @@ impl PairedDevices {
         let previous = self.clone();
         self.tokens.insert(device_id.to_owned(), hash_token(token));
         self.push_topics.remove(device_id);
+        self.order.retain(|id| id != device_id);
+        self.order.push(device_id.to_owned());
         while self.tokens.len() > MAX_DEVICES {
-            if let Some(oldest) = self.tokens.keys().next().cloned() {
-                self.tokens.remove(&oldest);
-                self.push_topics.remove(&oldest);
-            }
+            let Some(oldest) = self.order.iter().find(|id| *id != device_id).cloned() else {
+                break;
+            };
+            self.order.retain(|id| *id != oldest);
+            self.tokens.remove(&oldest);
+            self.push_topics.remove(&oldest);
         }
         if let Err(err) = self.save_atomic() {
             *self = previous;
@@ -189,6 +215,7 @@ impl PairedDevices {
         let previous = self.clone();
         self.tokens.remove(device_id);
         self.push_topics.remove(device_id);
+        self.order.retain(|id| id != device_id);
         if let Err(err) = self.save_atomic() {
             *self = previous;
             return Err(err);
@@ -201,6 +228,7 @@ impl PairedDevices {
             "pc_id": self.pc_id,
             "devices": self.tokens,
             "push_topics": self.push_topics,
+            "pair_order": self.order,
         });
         let bytes = serde_json::to_vec_pretty(&body)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
