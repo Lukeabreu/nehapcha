@@ -34,12 +34,10 @@ use crate::{
     capture::Frame,
     detection::geometry::{Placement, Rect},
     input::model::{InputBackend, InputError, Key, MouseButton},
-    macro_engine::{
-        engine::MacroEngine,
-        model::MacroState,
-        scheduler::{MacroAck, MacroError},
-    },
+    macro_engine::{control::MacroControl, engine::MacroEngine, model::MacroState},
 };
+
+pub use crate::macro_engine::control::MacroCommand;
 
 use super::{
     devices::PairedDevices,
@@ -70,7 +68,6 @@ const MAX_DEVICE_ID: usize = 128;
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const JPEG_QUALITIES: [u8; 3] = [88, 75, 60];
 
-type SharedInput = Arc<Mutex<Box<dyn InputBackend>>>;
 type PushTester = Arc<dyn Fn(String) -> bool + Send + Sync + 'static>;
 
 #[derive(Debug, Clone)]
@@ -142,17 +139,6 @@ pub struct MobileServer {
 
 pub type MobileService = MobileServer;
 
-/// A macro request from the desktop. It goes through the same gate as the phone's
-/// `macro_toggle`, so a start never races a mobile command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MacroCommand {
-    Start,
-    Pause,
-    Resume,
-    /// What the hotkey does: start when stopped, pause when running, resume when paused.
-    Toggle,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedDeviceInfo {
     pub id: String,
@@ -174,9 +160,9 @@ struct Shared {
     target_window: RwLock<Option<String>>,
     push_server: RwLock<Option<String>>,
     push_tester: RwLock<Option<PushTester>>,
-    engine: Option<Arc<Mutex<MacroEngine>>>,
-    input: Option<SharedInput>,
-    relay_gate: Mutex<()>,
+    control: Option<Arc<MacroControl>>,
+    /// Orders phone commands when there is no macro control to share a gate with.
+    fallback_gate: Mutex<()>,
     session: Mutex<SessionState>,
     clients: Mutex<HashMap<u64, ClientHandle>>,
     next_client: AtomicU64,
@@ -251,6 +237,16 @@ impl MobileServer {
         engine: Option<MacroEngine>,
         input: Option<Box<dyn InputBackend>>,
     ) -> io::Result<Self> {
+        let control = engine.map(|engine| Arc::new(MacroControl::new(engine, input)));
+        Self::bind_with_control(config, store, control).await
+    }
+
+    /// The macro and the phone's input belong to `control`; the server only reads and drives it.
+    pub async fn bind_with_control(
+        config: MobileServerConfig,
+        store: PairedDevices,
+        control: Option<Arc<MacroControl>>,
+    ) -> io::Result<Self> {
         let listener = match TcpListener::bind(SocketAddr::new(config.host, config.port)).await {
             Ok(listener) => listener,
             Err(_) if config.port != 0 => {
@@ -269,9 +265,8 @@ impl MobileServer {
             target_window: RwLock::new(None),
             push_server: RwLock::new(None),
             push_tester: RwLock::new(None),
-            engine: engine.map(|engine| Arc::new(Mutex::new(engine))),
-            input: input.map(|input| Arc::new(Mutex::new(input))),
-            relay_gate: Mutex::new(()),
+            control,
+            fallback_gate: Mutex::new(()),
             session: Mutex::new(SessionState::new()),
             clients: Mutex::new(HashMap::new()),
             next_client: AtomicU64::new(1),
@@ -320,11 +315,7 @@ impl MobileServer {
     }
 
     pub fn macro_state(&self) -> MacroState {
-        self.shared
-            .engine
-            .as_ref()
-            .map(|engine| lock(engine).state())
-            .unwrap_or(MacroState::Stopped)
+        macro_state(&self.shared)
     }
 
     pub fn is_interactive(&self) -> bool {
@@ -355,73 +346,6 @@ impl MobileServer {
     /// Sends the current `state` to every open session, e.g. after the macro changed on its own.
     pub fn notify_state(&self) {
         self.broadcast_state();
-    }
-
-    #[allow(clippy::await_holding_lock)]
-    pub async fn macro_command(&self, command: MacroCommand) -> Result<MacroAck, MobileError> {
-        let shared = self.shared.clone();
-        let result = run_blocking(move || {
-            let _gate = lock(&shared.relay_gate);
-            let engine = shared
-                .engine
-                .as_ref()
-                .ok_or_else(|| MobileError::Task("no macro engine".to_owned()))?;
-            let state = lock(engine).state();
-            let command = match command {
-                MacroCommand::Toggle => match state {
-                    MacroState::Stopped => MacroCommand::Start,
-                    MacroState::Running => MacroCommand::Pause,
-                    MacroState::Paused => MacroCommand::Resume,
-                    MacroState::PausePending | MacroState::Faulted => {
-                        return Err(MobileError::Task(MacroError::Faulted.to_string()));
-                    }
-                },
-                other => other,
-            };
-            if matches!(command, MacroCommand::Start | MacroCommand::Resume)
-                && matches!(state, MacroState::Stopped | MacroState::Paused)
-            {
-                shared.interactive.store(false, Ordering::Release);
-                if let Some(input) = shared.input.as_ref() {
-                    lock(input).release_all()?;
-                }
-            }
-            tokio::runtime::Handle::current()
-                .block_on(async {
-                    match command {
-                        MacroCommand::Start => lock(engine).start().await,
-                        MacroCommand::Pause => lock(engine).pause().await,
-                        MacroCommand::Resume | MacroCommand::Toggle => lock(engine).resume().await,
-                    }
-                })
-                .map_err(|err| MobileError::Task(err.to_string()))
-        })
-        .await;
-        self.broadcast_state();
-        result
-    }
-
-    /// Puts a new engine in place of the current one, which is shut down first. If that shutdown
-    /// cannot confirm the input was released, the old engine stays and the error is returned.
-    #[allow(clippy::await_holding_lock)]
-    pub async fn replace_macro(&self, replacement: MacroEngine) -> Result<(), MobileError> {
-        let shared = self.shared.clone();
-        let result = run_blocking(move || {
-            let _gate = lock(&shared.relay_gate);
-            let engine = shared
-                .engine
-                .as_ref()
-                .ok_or_else(|| MobileError::Task("no macro engine".to_owned()))?;
-            let mut current = lock(engine);
-            tokio::runtime::Handle::current()
-                .block_on(current.shutdown())
-                .map_err(|err| MobileError::Task(err.to_string()))?;
-            *current = replacement;
-            Ok(())
-        })
-        .await;
-        self.broadcast_state();
-        result
     }
 
     pub fn has_viewers(&self) -> bool {
@@ -469,36 +393,38 @@ impl MobileServer {
         *write(&self.shared.push_tester) = Some(Arc::new(tester));
     }
 
+    /// A running macro is paused before typing is allowed; turning it off releases any input.
     pub async fn set_interactive(&self, interactive: bool) -> Result<(), MobileError> {
         let shared = self.shared.clone();
-        let result = run_blocking(move || {
-            let _gate = lock(&shared.relay_gate);
+        run_blocking(move || {
+            let _gate = gate(&shared);
             if interactive == shared.interactive.load(Ordering::Acquire) {
                 return Ok(());
             }
-            if interactive {
-                let state = shared
-                    .engine
-                    .as_ref()
-                    .map(|engine| lock(engine).state())
-                    .unwrap_or(MacroState::Stopped);
-                if matches!(state, MacroState::Running | MacroState::PausePending)
-                    && let Some(engine) = shared.engine.as_ref()
-                {
-                    tokio::runtime::Handle::current()
-                        .block_on(lock(engine).pause())
-                        .map_err(|err| MobileError::Task(err.to_string()))?;
-                }
+            if interactive
+                && let Some(control) = shared.control.as_ref()
+                && matches!(
+                    control.state(),
+                    MacroState::Running | MacroState::PausePending
+                )
+            {
+                control
+                    .run_locked(MacroCommand::Pause)
+                    .map_err(|err| MobileError::Task(err.to_string()))?;
             }
-            shared.interactive.store(interactive, Ordering::Release);
-            if !interactive && let Some(input) = shared.input.as_ref() {
-                lock(input).release_all()?;
+            {
+                // Under the session lock, a client registering now sees either the old flag and
+                // this broadcast, or the new flag in its snapshot.
+                let _session = lock(&shared.session);
+                shared.interactive.store(interactive, Ordering::Release);
+                broadcast_control(&shared, current_state_message(&shared));
+            }
+            if !interactive && let Some(input) = shared.control.as_ref().and_then(|c| c.input()) {
+                lock(&input).release_all()?;
             }
             Ok(())
         })
-        .await;
-        self.broadcast_state();
-        result
+        .await
     }
 
     pub fn publish_appeared(
@@ -813,29 +739,7 @@ impl MobileServer {
     }
 
     fn broadcast_state(&self) {
-        let message = state_message(
-            self.shared.interactive.load(Ordering::Acquire),
-            self.macro_name(),
-            read(&self.shared.push_server).as_deref(),
-        );
-        self.broadcast_control(message);
-    }
-
-    fn macro_name(&self) -> &'static str {
-        let Some(_) = self.shared.engine else {
-            return "none";
-        };
-        match self.macro_state() {
-            MacroState::Stopped | MacroState::Paused => "paused",
-            MacroState::Running | MacroState::PausePending => "running",
-            MacroState::Faulted => "none",
-        }
-    }
-
-    fn broadcast_control(&self, message: Value) {
-        for client in lock(&self.shared.clients).values() {
-            client.control(message.clone());
-        }
+        broadcast_control(&self.shared, current_state_message(&self.shared));
     }
 
     /// Appeared frames always take the slot; updates skip congested clients.
@@ -1224,41 +1128,26 @@ async fn handle_command(shared: &Arc<Shared>, client: &ClientHandle, device_id: 
                     }
                 },
             };
-            let status = validate_and_execute(shared, command, requested_session).await;
+            let status = validate_and_execute(shared, command, requested_session, device_id).await;
             client.control(result_message(status));
         }
     }
 }
 
-#[allow(clippy::await_holding_lock)]
 async fn macro_toggle(shared: &Arc<Shared>) -> &'static str {
-    let shared = shared.clone();
+    let Some(control) = shared.control.clone() else {
+        return "macro_off";
+    };
     match run_blocking(move || {
-        let _gate = lock(&shared.relay_gate);
-        let Some(engine) = shared.engine.as_ref() else {
-            return Ok("macro_off");
-        };
-        let state = lock(engine).state();
-        if matches!(state, MacroState::Faulted | MacroState::PausePending) {
+        let _gate = control.lock_gate();
+        if matches!(
+            control.state(),
+            MacroState::Faulted | MacroState::PausePending
+        ) {
             return Ok("macro_off");
         }
-        if matches!(state, MacroState::Stopped | MacroState::Paused) {
-            shared.interactive.store(false, Ordering::Release);
-            if let Some(input) = shared.input.as_ref() {
-                lock(input).release_all()?;
-            }
-        }
-        tokio::runtime::Handle::current()
-            .block_on(async {
-                match state {
-                    MacroState::Stopped => lock(engine).start().await,
-                    MacroState::Running => lock(engine).pause().await,
-                    MacroState::Paused => lock(engine).resume().await,
-                    MacroState::PausePending | MacroState::Faulted => {
-                        Err(crate::macro_engine::scheduler::MacroError::Faulted)
-                    }
-                }
-            })
+        control
+            .run_locked(MacroCommand::Toggle)
             .map_err(|err| MobileError::Task(err.to_string()))?;
         Ok("sent")
     })
@@ -1273,18 +1162,24 @@ async fn validate_and_execute(
     shared: &Arc<Shared>,
     command: MobileCommand,
     requested_session: Option<u64>,
+    device_id: &str,
 ) -> &'static str {
     let shared = shared.clone();
-    let command_frame = command.frame_id();
+    let scope = OwnedScope {
+        session: requested_session,
+        frame: command.frame_id(),
+        device_id: device_id.to_owned(),
+    };
     match run_blocking(move || {
-        let _gate = lock(&shared.relay_gate);
-        validate_command(&shared, requested_session, command_frame)?;
+        let _gate = gate(&shared);
+        validate_command(&shared, scope.borrowed())?;
         let input = shared
-            .input
+            .control
             .as_ref()
+            .and_then(|control| control.input())
             .ok_or_else(|| MobileError::Task("mobile input backend is unavailable".to_owned()))?;
-        let mut input = lock(input);
-        let result = command.execute(&shared, &mut input, requested_session, command_frame);
+        let mut input = lock(&input);
+        let result = command.execute(&shared, &mut input, scope.borrowed());
         if result.is_err() {
             let _ = input.release_all();
         }
@@ -1299,11 +1194,36 @@ async fn validate_and_execute(
     }
 }
 
-fn validate_command(
-    shared: &Arc<Shared>,
-    requested_session: Option<u64>,
-    command_frame: u64,
-) -> Result<Placement, MobileError> {
+/// Which captcha frame a phone command targets and which device sent it.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    session: Option<u64>,
+    frame: u64,
+    device_id: &'a str,
+}
+
+struct OwnedScope {
+    session: Option<u64>,
+    frame: u64,
+    device_id: String,
+}
+
+impl OwnedScope {
+    fn borrowed(&self) -> Scope<'_> {
+        Scope {
+            session: self.session,
+            frame: self.frame,
+            device_id: &self.device_id,
+        }
+    }
+}
+
+/// Runs before every single input step, so a revoked device or a changed captcha stops a
+/// command that is already running.
+fn validate_command(shared: &Arc<Shared>, scope: Scope<'_>) -> Result<Placement, MobileError> {
+    if !lock(&shared.devices).is_paired(scope.device_id) {
+        return Err(MobileError::Rejected(RelayStatus::Unauthorized));
+    }
     let session = lock(&shared.session);
     if !shared.interactive.load(Ordering::Acquire) {
         return Err(MobileError::Rejected(RelayStatus::StreamOff));
@@ -1311,11 +1231,7 @@ fn validate_command(
     if !session.active || now_millis(shared) >= session.expires_at_ms {
         return Err(MobileError::Rejected(RelayStatus::Stale));
     }
-    let macro_state = shared
-        .engine
-        .as_ref()
-        .map(|engine| lock(engine).state())
-        .unwrap_or(MacroState::Stopped);
+    let macro_state = macro_state(shared);
     RelayGuard::new(
         session.session_id,
         session.frame_id,
@@ -1324,10 +1240,7 @@ fn validate_command(
         shared.foreground.load(Ordering::Acquire),
     )
     .with_placed_since(session.placed_since)
-    .validate(
-        requested_session.unwrap_or(session.session_id),
-        command_frame,
-    )
+    .validate(scope.session.unwrap_or(session.session_id), scope.frame)
     .map_err(MobileError::Rejected)?;
     Ok(session.placement)
 }
@@ -1335,11 +1248,10 @@ fn validate_command(
 fn emit_input(
     shared: &Arc<Shared>,
     input: &mut Box<dyn InputBackend>,
-    requested_session: Option<u64>,
-    command_frame: u64,
+    scope: Scope<'_>,
     operation: impl FnOnce(&mut Box<dyn InputBackend>, Placement) -> Result<(), InputError>,
 ) -> Result<(), MobileError> {
-    let placement = validate_command(shared, requested_session, command_frame)?;
+    let placement = validate_command(shared, scope)?;
     if let Some(target) = read(&shared.target_window).as_deref() {
         let focused = input
             .foreground_window_title()?
@@ -1484,118 +1396,51 @@ impl MobileCommand {
         self,
         shared: &Arc<Shared>,
         input: &mut Box<dyn InputBackend>,
-        requested_session: Option<u64>,
-        command_frame: u64,
+        scope: Scope<'_>,
     ) -> Result<(), MobileError> {
         match self {
             Self::Answer { text, .. } => {
-                click_at(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |placement| placement.input,
-                )?;
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.key_down(Key::Control),
-                )?;
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.key_down(Key::A),
-                )?;
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.key_up(Key::A),
-                )?;
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.key_up(Key::Control),
-                )?;
-                type_text(shared, input, requested_session, command_frame, &text)?;
-                tap(shared, input, requested_session, command_frame, Key::Enter)
+                click_at(shared, input, scope, |placement| placement.input)?;
+                emit_input(shared, input, scope, |input, _| {
+                    input.key_down(Key::Control)
+                })?;
+                emit_input(shared, input, scope, |input, _| input.key_down(Key::A))?;
+                emit_input(shared, input, scope, |input, _| input.key_up(Key::A))?;
+                emit_input(shared, input, scope, |input, _| input.key_up(Key::Control))?;
+                type_text(shared, input, scope, &text)?;
+                tap(shared, input, scope, Key::Enter)
             }
-            Self::Click { x, y, .. } => click_at(
-                shared,
-                input,
-                requested_session,
-                command_frame,
-                |placement| absolute_point(placement.rect, x, y),
-            ),
+            Self::Click { x, y, .. } => click_at(shared, input, scope, |placement| {
+                absolute_point(placement.rect, x, y)
+            }),
             Self::Drag { points, .. } => {
                 let first = &points[0];
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, placement| {
-                        let (x, y) = absolute_point(placement.rect, first.x, first.y);
-                        input.mouse_move(x, y, false)
-                    },
-                )?;
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.mouse_down(MouseButton::Left),
-                )?;
+                emit_input(shared, input, scope, |input, placement| {
+                    let (x, y) = absolute_point(placement.rect, first.x, first.y);
+                    input.mouse_move(x, y, false)
+                })?;
+                emit_input(shared, input, scope, |input, _| {
+                    input.mouse_down(MouseButton::Left)
+                })?;
                 let started = Instant::now();
                 for point in &points[1..] {
                     if let Some(at_ms) = point.at_ms {
                         let target = Duration::from_millis(at_ms);
                         std::thread::sleep(target.saturating_sub(started.elapsed()));
                     }
-                    emit_input(
-                        shared,
-                        input,
-                        requested_session,
-                        command_frame,
-                        |input, placement| {
-                            let (x, y) = absolute_point(placement.rect, point.x, point.y);
-                            input.mouse_move(x, y, false)
-                        },
-                    )?;
+                    emit_input(shared, input, scope, |input, placement| {
+                        let (x, y) = absolute_point(placement.rect, point.x, point.y);
+                        input.mouse_move(x, y, false)
+                    })?;
                 }
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.mouse_up(MouseButton::Left),
-                )
+                emit_input(shared, input, scope, |input, _| {
+                    input.mouse_up(MouseButton::Left)
+                })
             }
-            Self::FocusInput { .. } => click_at(
-                shared,
-                input,
-                requested_session,
-                command_frame,
-                |placement| placement.input,
-            ),
-            Self::Confirm { .. } => click_at(
-                shared,
-                input,
-                requested_session,
-                command_frame,
-                |placement| placement.confirm,
-            ),
-            Self::Text { text, .. } => {
-                type_text(shared, input, requested_session, command_frame, &text)
-            }
-            Self::Key { key, .. } => tap(shared, input, requested_session, command_frame, key),
+            Self::FocusInput { .. } => click_at(shared, input, scope, |placement| placement.input),
+            Self::Confirm { .. } => click_at(shared, input, scope, |placement| placement.confirm),
+            Self::Text { text, .. } => type_text(shared, input, scope, &text),
+            Self::Key { key, .. } => tap(shared, input, scope, key),
         }
     }
 }
@@ -1631,64 +1476,35 @@ fn whole_frame(frame: &Frame) -> Placement {
 fn click_at(
     shared: &Arc<Shared>,
     input: &mut Box<dyn InputBackend>,
-    requested_session: Option<u64>,
-    command_frame: u64,
+    scope: Scope<'_>,
     at: impl Fn(&Placement) -> (i32, i32),
 ) -> Result<(), MobileError> {
-    emit_input(
-        shared,
-        input,
-        requested_session,
-        command_frame,
-        |input, placement| {
-            let (x, y) = at(&placement);
-            input.mouse_move(x, y, false)
-        },
-    )?;
-    emit_input(
-        shared,
-        input,
-        requested_session,
-        command_frame,
-        |input, _| input.mouse_down(MouseButton::Left),
-    )?;
-    emit_input(
-        shared,
-        input,
-        requested_session,
-        command_frame,
-        |input, _| input.mouse_up(MouseButton::Left),
-    )
+    emit_input(shared, input, scope, |input, placement| {
+        let (x, y) = at(&placement);
+        input.mouse_move(x, y, false)
+    })?;
+    emit_input(shared, input, scope, |input, _| {
+        input.mouse_down(MouseButton::Left)
+    })?;
+    emit_input(shared, input, scope, |input, _| {
+        input.mouse_up(MouseButton::Left)
+    })
 }
 
 fn tap(
     shared: &Arc<Shared>,
     input: &mut Box<dyn InputBackend>,
-    requested_session: Option<u64>,
-    command_frame: u64,
+    scope: Scope<'_>,
     key: Key,
 ) -> Result<(), MobileError> {
-    emit_input(
-        shared,
-        input,
-        requested_session,
-        command_frame,
-        |input, _| input.key_down(key),
-    )?;
-    emit_input(
-        shared,
-        input,
-        requested_session,
-        command_frame,
-        |input, _| input.key_up(key),
-    )
+    emit_input(shared, input, scope, |input, _| input.key_down(key))?;
+    emit_input(shared, input, scope, |input, _| input.key_up(key))
 }
 
 fn type_text(
     shared: &Arc<Shared>,
     input: &mut Box<dyn InputBackend>,
-    requested_session: Option<u64>,
-    command_frame: u64,
+    scope: Scope<'_>,
     text: &str,
 ) -> Result<(), MobileError> {
     for character in text.chars() {
@@ -1698,23 +1514,11 @@ fn type_text(
             ))
         })?;
         if shift {
-            emit_input(
-                shared,
-                input,
-                requested_session,
-                command_frame,
-                |input, _| input.key_down(Key::Shift),
-            )?;
+            emit_input(shared, input, scope, |input, _| input.key_down(Key::Shift))?;
         }
-        tap(shared, input, requested_session, command_frame, key)?;
+        tap(shared, input, scope, key)?;
         if shift {
-            emit_input(
-                shared,
-                input,
-                requested_session,
-                command_frame,
-                |input, _| input.key_up(Key::Shift),
-            )?;
+            emit_input(shared, input, scope, |input, _| input.key_up(Key::Shift))?;
         }
     }
     Ok(())
@@ -1795,11 +1599,40 @@ fn encode_jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, MobileError> {
     Ok(jpeg)
 }
 
+fn macro_state(shared: &Arc<Shared>) -> MacroState {
+    shared
+        .control
+        .as_ref()
+        .map(|control| control.state())
+        .unwrap_or(MacroState::Stopped)
+}
+
+fn gate(shared: &Arc<Shared>) -> MutexGuard<'_, ()> {
+    match shared.control.as_ref() {
+        Some(control) => control.lock_gate(),
+        None => lock(&shared.fallback_gate),
+    }
+}
+
+fn current_state_message(shared: &Arc<Shared>) -> Value {
+    state_message(
+        shared.interactive.load(Ordering::Acquire),
+        macro_name(shared),
+        read(&shared.push_server).as_deref(),
+    )
+}
+
+fn broadcast_control(shared: &Arc<Shared>, message: Value) {
+    for client in lock(&shared.clients).values() {
+        client.control(message.clone());
+    }
+}
+
 fn macro_name(shared: &Arc<Shared>) -> &'static str {
-    let Some(engine) = shared.engine.as_ref() else {
+    if shared.control.is_none() {
         return "none";
-    };
-    match lock(engine).state() {
+    }
+    match macro_state(shared) {
         MacroState::Stopped | MacroState::Paused => "paused",
         MacroState::Running | MacroState::PausePending => "running",
         MacroState::Faulted => "none",

@@ -282,7 +282,10 @@ async fn target_window_mismatch_emits_no_input() {
         Box::new(backend),
     );
 
-    engine.start().await.unwrap();
+    assert_eq!(
+        engine.start().await,
+        Err(crate::macro_engine::scheduler::MacroError::TargetNotFocused)
+    );
 
     assert_eq!(engine.state(), MacroState::Stopped);
     assert!(events.lock().unwrap().is_empty());

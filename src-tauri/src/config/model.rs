@@ -81,11 +81,17 @@ impl Default for MacroConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileConfig {
     pub stream_fps: u32,
+    /// "Allow typing from the phone", kept across restarts.
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 impl Default for MobileConfig {
     fn default() -> Self {
-        Self { stream_fps: 15 }
+        Self {
+            stream_fps: 15,
+            interactive: false,
+        }
     }
 }
 

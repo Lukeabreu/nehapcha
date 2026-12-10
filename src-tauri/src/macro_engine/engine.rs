@@ -17,6 +17,28 @@ use super::{
 
 const DEFAULT_ACTION_CAPACITY: usize = 1024;
 const PAUSE_TIMEOUT: Duration = Duration::from_millis(500);
+/// An actor that does not answer in this time is treated as unable to confirm a neutral input.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Reads an engine's state without holding the engine itself.
+#[derive(Clone)]
+pub struct MacroStateReader {
+    state: Arc<Mutex<MacroState>>,
+    faulted: Arc<AtomicBool>,
+}
+
+impl MacroStateReader {
+    pub fn get(&self) -> MacroState {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.faulted.load(Ordering::Acquire) {
+            *state = MacroState::Faulted;
+        }
+        *state
+    }
+}
 
 pub struct MacroEngine {
     definition: MacroDefinition,
@@ -104,14 +126,14 @@ impl MacroEngine {
     }
 
     pub fn state(&self) -> MacroState {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.faulted.load(Ordering::Acquire) {
-            *state = MacroState::Faulted;
+        self.state_reader().get()
+    }
+
+    pub fn state_reader(&self) -> MacroStateReader {
+        MacroStateReader {
+            state: self.state.clone(),
+            faulted: self.faulted.clone(),
         }
-        *state
     }
 
     async fn request(
@@ -122,7 +144,13 @@ impl MacroEngine {
         self.commands
             .send(command(responder))
             .map_err(|_| MacroError::SchedulerStopped)?;
-        response.await.map_err(|_| MacroError::SchedulerStopped)?
+        match tokio::time::timeout(REQUEST_TIMEOUT, response).await {
+            Ok(answer) => answer.map_err(|_| MacroError::SchedulerStopped)?,
+            Err(_) => {
+                self.mark_faulted();
+                Err(MacroError::Timeout)
+            }
+        }
     }
 
     fn pause_channel_failure(&self) -> MacroError {

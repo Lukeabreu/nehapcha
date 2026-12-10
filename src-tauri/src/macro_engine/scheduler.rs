@@ -26,6 +26,7 @@ pub enum MacroError {
     Timeout,
     Faulted,
     SchedulerStopped,
+    TargetNotFocused,
 }
 
 impl std::fmt::Display for MacroError {
@@ -39,6 +40,7 @@ impl std::fmt::Display for MacroError {
             Self::Timeout => write!(f, "timed out waiting for macro neutralization"),
             Self::Faulted => write!(f, "macro is faulted"),
             Self::SchedulerStopped => write!(f, "macro scheduler stopped"),
+            Self::TargetNotFocused => write!(f, "the macro's target window is not in focus"),
         }
     }
 }
@@ -308,9 +310,7 @@ impl Scheduler {
 
         self.backend.health().map_err(MacroError::Input)?;
         if !self.target_matches().map_err(MacroError::Input)? {
-            self.queue.clear();
-            self.set_state(MacroState::Stopped);
-            return Ok(self.ack());
+            return Err(MacroError::TargetNotFocused);
         }
 
         self.generation = self.generation.saturating_add(1);

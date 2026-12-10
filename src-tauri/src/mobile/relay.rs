@@ -8,6 +8,7 @@ pub enum RelayStatus {
     Stale,
     MacroOff,
     NotFocused,
+    Unauthorized,
 }
 
 impl RelayStatus {
@@ -17,6 +18,7 @@ impl RelayStatus {
             Self::Stale => "stale",
             Self::MacroOff => "macro_off",
             Self::NotFocused => "not_focused",
+            Self::Unauthorized => "unauthorized",
         }
     }
 }

@@ -23,12 +23,13 @@ use crate::{
     hotkey::HotkeyListener,
     input::model::InputBackend,
     macro_engine::{
+        control::{MacroCommand, MacroControl},
         engine::MacroEngine,
-        model::{MacroAction, MacroDefinition, MacroState},
+        model::{MacroAction, MacroDefinition, MacroState, RepeatMode},
     },
     mobile::{
         devices::PairedDevices,
-        server::{MacroCommand, MobileServer, MobileServerConfig},
+        server::{MobileServer, MobileServerConfig},
     },
     monitor::{Monitor, MonitorMessage, MonitorSettings},
     notifications::{
@@ -289,6 +290,7 @@ struct Inner {
     config: Arc<Mutex<AppConfig>>,
     config_warnings: Vec<String>,
     macro_definition: Mutex<MacroDefinition>,
+    macro_control: Arc<MacroControl>,
     mobile: Option<Arc<MobileServer>>,
     mobile_error: Mutex<Option<String>>,
     hub: NotificationHub,
@@ -349,15 +351,17 @@ impl AppState {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let server_config = MobileServerConfig::default();
         let host_name = server_config.name.clone();
+        let macro_control = Arc::new(MacroControl::new(
+            MacroEngine::new(definition.clone(), input_backend()),
+            Some(input_backend()),
+        ));
         let (mobile, mobile_error) =
             match PairedDevices::load(&data_dir.join("paired_devices.json")) {
                 Ok(devices) => {
-                    let engine = MacroEngine::new(definition.clone(), input_backend());
-                    match MobileServer::bind_with_input(
+                    match MobileServer::bind_with_control(
                         server_config,
                         devices,
-                        Some(engine),
-                        Some(input_backend()),
+                        Some(macro_control.clone()),
                     )
                     .await
                     {
@@ -374,6 +378,7 @@ impl AppState {
         if let Some(mobile) = mobile.as_ref() {
             mobile.set_foreground(cfg!(windows));
             apply_mobile_config(mobile, &app_config);
+            let _ = mobile.set_interactive(app_config.mobile.interactive).await;
             install_push_tester(mobile, config.clone(), clock.clone(), host_name.clone());
         }
 
@@ -464,6 +469,7 @@ impl AppState {
                 config,
                 config_warnings,
                 macro_definition: Mutex::new(definition.clone()),
+                macro_control,
                 mobile,
                 mobile_error: Mutex::new(mobile_error),
                 hub,
@@ -538,10 +544,7 @@ impl AppState {
         let state = self.clone();
         tauri::async_runtime::spawn(async move {
             while hotkey_rx.recv().await.is_some() {
-                if let Ok(mobile) = state.mobile() {
-                    let _ = mobile.macro_command(MacroCommand::Toggle).await;
-                }
-                state.emit_macro_state();
+                let _ = state.macro_command(MacroCommand::Toggle).await;
             }
         });
 
@@ -658,12 +661,9 @@ impl AppState {
         let pause = (event.kind == CaptchaEventKind::Appeared).then(|| {
             let state = self.clone();
             tauri::async_runtime::spawn(async move {
-                if let Ok(mobile) = state.mobile()
-                    && matches!(mobile.macro_state(), MacroState::Running)
-                {
-                    let _ = mobile.macro_command(MacroCommand::Pause).await;
+                if matches!(state.inner.macro_control.state(), MacroState::Running) {
+                    let _ = state.macro_command(MacroCommand::Pause).await;
                 }
-                state.emit_macro_state();
             })
         });
         self.inner.hub.publish(event);
@@ -717,10 +717,10 @@ impl AppState {
             let _ = tauri::async_runtime::spawn_blocking(move || monitor.stop()).await;
         }
         lock(&self.inner.hotkey).take();
+        if matches!(self.inner.macro_control.state(), MacroState::Running) {
+            let _ = self.inner.macro_control.command(MacroCommand::Pause).await;
+        }
         if let Ok(mobile) = self.mobile() {
-            if matches!(mobile.macro_state(), MacroState::Running) {
-                let _ = mobile.macro_command(MacroCommand::Pause).await;
-            }
             let _ = mobile.stop().await;
         }
         if let Some(whatsapp) = self.inner.whatsapp.as_ref() {
@@ -922,17 +922,15 @@ impl AppState {
 
     pub fn macro_state(&self) -> MacroStatePayload {
         MacroStatePayload {
-            state: self
-                .inner
-                .mobile
-                .as_ref()
-                .map(|mobile| mobile.macro_state().into())
-                .unwrap_or(MacroStateView::Unavailable),
+            state: self.inner.macro_control.state().into(),
             hotkey_error: lock(&self.inner.hotkey_error).clone(),
         }
     }
 
     fn emit_macro_state(&self) {
+        if let Ok(mobile) = self.mobile() {
+            mobile.notify_state();
+        }
         self.emit(EVENT_MACRO, self.macro_state());
     }
 
@@ -945,16 +943,16 @@ impl AppState {
 
     pub async fn save_macro(&self, definition: MacroDefinition) -> CommandResult<MacroSnapshot> {
         validate_macro(&definition)?;
-        let mobile = self.mobile()?.clone();
         if !matches!(
-            mobile.macro_state(),
+            self.inner.macro_control.state(),
             MacroState::Stopped | MacroState::Paused
         ) {
             return Err("stop the macro before changing it".to_owned());
         }
         let engine = MacroEngine::new(definition.clone(), input_backend());
-        mobile
-            .replace_macro(engine)
+        self.inner
+            .macro_control
+            .replace(engine, None)
             .await
             .map_err(|error| error.to_string())?;
         let previous_hotkey = lock(&self.inner.macro_definition).hotkey.clone();
@@ -973,7 +971,7 @@ impl AppState {
     }
 
     pub async fn macro_command(&self, command: MacroCommand) -> CommandResult<MacroStatePayload> {
-        let result = self.mobile()?.macro_command(command).await;
+        let result = self.inner.macro_control.command(command).await;
         self.emit_macro_state();
         result.map_err(|error| error.to_string())?;
         Ok(self.macro_state())
@@ -983,7 +981,7 @@ impl AppState {
     pub async fn stop_macro(&self) -> CommandResult<MacroStatePayload> {
         let definition = lock(&self.inner.macro_definition).clone();
         let engine = MacroEngine::new(definition, input_backend());
-        let result = self.mobile()?.replace_macro(engine).await;
+        let result = self.inner.macro_control.replace(engine, None).await;
         self.emit_macro_state();
         result.map_err(|error| error.to_string())?;
         Ok(self.macro_state())
@@ -1057,6 +1055,9 @@ impl AppState {
         self.emit(EVENT_MOBILE, view.clone());
         self.emit_macro_state();
         result.map_err(|error| error.to_string())?;
+        let applied = view.interactive;
+        self.update_config(|config| config.mobile.interactive = applied)
+            .map_err(|_| "phone typing changed but could not be saved".to_owned())?;
         Ok(view)
     }
 
@@ -1500,6 +1501,15 @@ fn validate_macro(definition: &MacroDefinition) -> CommandResult<()> {
         {
             return Err("a delay can be at most one hour".to_owned());
         }
+    }
+    // Without a wait, a loop would send input as fast as the CPU allows.
+    if definition.repeat == RepeatMode::Loop
+        && !definition
+            .actions
+            .iter()
+            .any(|action| matches!(action, MacroAction::Delay { duration_ms } if *duration_ms > 0))
+    {
+        return Err("a looping macro needs at least one delay".to_owned());
     }
     if let Some(title) = definition.target_window.as_deref()
         && (title.contains('\0') || title.chars().count() > MAX_TITLE_CHARS)

@@ -16,6 +16,7 @@ const SUPPORTED_LEGACY_KEYS: &[&str] = &[
     "capture",
     "window_title",
     "stream_fps",
+    "interactive_view",
     "macro_hotkey",
     "sound_file",
     "sound_repeat_s",

@@ -192,6 +192,20 @@ pub(crate) fn parse_config_table(table: &toml::Table) -> ConfigLoad {
         &mut warnings,
     );
 
+    let interactive = resolve_field(
+        table,
+        Some("mobile"),
+        "interactive",
+        &["interactive_view"],
+        false,
+        |value| {
+            value
+                .as_bool()
+                .ok_or_else(|| "interactive must be a boolean".to_owned())
+        },
+        &mut warnings,
+    );
+
     let push_enabled = resolve_field(
         table,
         Some("notifications"),
@@ -258,7 +272,10 @@ pub(crate) fn parse_config_table(table: &toml::Table) -> ConfigLoad {
                 sound_file,
             },
             r#macro: MacroConfig { hotkey },
-            mobile: MobileConfig { stream_fps },
+            mobile: MobileConfig {
+                stream_fps,
+                interactive,
+            },
             notifications: NotificationConfig {
                 push_enabled,
                 push_server,
