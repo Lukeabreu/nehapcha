@@ -141,10 +141,41 @@ impl AlertAudio {
     }
 
     pub fn tick(&mut self, now_ms: u64) -> Result<(), AudioError> {
-        if self.active_session.is_some() && self.repeat.due(now_ms) {
-            self.play()?;
+        if self.active_session.is_some()
+            && self.repeat.due(now_ms)
+            && let Err(error) = self.play()
+        {
+            self.repeat.retry_soon(now_ms);
+            return Err(error);
         }
         Ok(())
+    }
+
+    /// Applies new settings in place, so an alert that is ringing keeps its session and repeat.
+    pub fn reconfigure(
+        &mut self,
+        config: &AudioConfig,
+        default_sound: PathBuf,
+        now_ms: u64,
+    ) -> Result<(), AudioError> {
+        self.set_volume(config.volume)?;
+        self.sound_file = config
+            .sound_file
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or(default_sound);
+        self.repeat.set_interval(config.repeat_seconds);
+        if self.active_session.is_some() && !self.repeat.is_scheduled() {
+            self.repeat.start(now_ms);
+        }
+        Ok(())
+    }
+
+    pub fn replace_output(&mut self, output: Box<dyn AudioOutput>) {
+        *self
+            .output
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = output;
     }
 
     pub fn test(&self) -> Result<(), AudioError> {

@@ -288,6 +288,7 @@ struct Inner {
     paths: AppPaths,
     host_name: String,
     config: Arc<Mutex<AppConfig>>,
+    config_write: Mutex<()>,
     config_warnings: Vec<String>,
     macro_definition: Mutex<MacroDefinition>,
     macro_control: Arc<MacroControl>,
@@ -467,6 +468,7 @@ impl AppState {
                 paths,
                 host_name,
                 config,
+                config_write: Mutex::new(()),
                 config_warnings,
                 macro_definition: Mutex::new(definition.clone()),
                 macro_control,
@@ -519,6 +521,8 @@ impl AppState {
     }
 
     fn update_config(&self, change: impl FnOnce(&mut AppConfig)) -> CommandResult<AppConfig> {
+        // Read, change and write as one step, so two saves never drop each other's change.
+        let _writing = lock(&self.inner.config_write);
         let mut updated = self.config();
         change(&mut updated);
         config::save_atomic(&self.inner.paths.config, &updated)
@@ -795,18 +799,35 @@ impl AppState {
             config.mobile.stream_fps = settings.stream_fps;
         })?;
         if previous.audio != updated.audio {
-            let rebuilt = build_audio(&updated, &self.inner.paths.sound);
             let mut audio = lock(&self.inner.audio);
-            if let Some(player) = audio.player.as_mut() {
-                let _ = player.stop();
-            }
-            match rebuilt {
-                Ok(player) => {
+            let result = if audio.player.is_none() {
+                build_audio(&updated, &self.inner.paths.sound).map(|player| {
                     audio.player = Some(player);
-                    audio.error = None;
+                })
+            } else {
+                // Only an output that already failed is recreated; the player keeps the alert.
+                let fresh_output = audio.error.is_some().then(RodioAudio::new);
+                match audio.player.as_mut() {
+                    Some(player) => {
+                        let mut result = player
+                            .reconfigure(&updated.audio, self.inner.paths.sound.clone(), now_ms())
+                            .map_err(|error| error.to_string());
+                        match fresh_output {
+                            Some(Ok(output)) => player.replace_output(Box::new(output)),
+                            Some(Err(error)) => result = Err(error.to_string()),
+                            None => {}
+                        }
+                        if !updated.audio.enabled {
+                            let _ = player.stop();
+                        }
+                        result
+                    }
+                    None => Ok(()),
                 }
+            };
+            match result {
+                Ok(()) => audio.error = None,
                 Err(message) => {
-                    audio.player = None;
                     audio.error = Some(message.clone());
                     drop(audio);
                     self.emit(EVENT_AUDIO_ERROR, AudioErrorPayload { message });
