@@ -73,8 +73,10 @@ impl WindowsCapture {
             .map_err(|error| CaptureError::Failed(error.to_string()))?;
         let gray = image
             .as_raw()
-            .chunks_exact(4)
-            .map(|pixel| luma(pixel[0], pixel[1], pixel[2]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[red, green, blue, _]| luma(red, green, blue))
             .collect();
         Ok(Frame {
             width: image.width(),
@@ -108,7 +110,7 @@ impl WindowsCapture {
             }
             let bitmap = CreateCompatibleBitmap(window_dc, width, height);
             if bitmap.is_invalid() {
-                DeleteDC(memory_dc);
+                let _ = DeleteDC(memory_dc);
                 ReleaseDC(Some(window), window_dc);
                 return Err(CaptureError::Failed(Error::from_win32().to_string()));
             }
@@ -144,8 +146,10 @@ impl WindowsCapture {
                     return Err(CaptureError::Failed(Error::from_win32().to_string()));
                 }
                 let gray = bgra
-                    .chunks_exact(4)
-                    .map(|pixel| luma(pixel[2], pixel[1], pixel[0]))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&[blue, green, red, _]| luma(red, green, blue))
                     .collect();
                 Ok(Frame {
                     width: width as u32,
@@ -155,8 +159,8 @@ impl WindowsCapture {
                 })
             })();
             SelectObject(memory_dc, previous);
-            DeleteObject(HGDIOBJ(bitmap.0));
-            DeleteDC(memory_dc);
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(memory_dc);
             ReleaseDC(Some(window), window_dc);
             result
         }
