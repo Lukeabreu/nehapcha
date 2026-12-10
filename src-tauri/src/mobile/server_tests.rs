@@ -598,7 +598,10 @@ async fn captcha_frames_flow_over_data_channels() {
     assert_eq!((header.kind, header.frame_id), (FrameKind::Updated, 6));
 
     assert!(server.publish_gone());
-    assert_eq!(peer.receive().await["event"], "gone");
+    let gone = peer.receive().await;
+    assert_eq!(gone["event"], "gone");
+    // The phone keeps a picture newer than this as the next session's first frame.
+    assert_eq!(gone["frame_id"], 6);
     let (header, jpeg) = peer.receive_frame().await;
     assert_eq!((header.kind, header.frame_id), (FrameKind::Gone, 6));
     assert!(jpeg.is_empty());

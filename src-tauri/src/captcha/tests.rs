@@ -41,3 +41,33 @@ fn captcha_sessions_increment_and_share_expiration() {
             .is_none()
     );
 }
+
+#[test]
+fn a_restarted_detector_never_reuses_a_session_id() {
+    use super::session::SessionIds;
+
+    let ids = SessionIds::starting_after(1_800_000_000_000);
+    let mut first = CaptchaSessions::with_ids(ids.clone());
+    let one = first
+        .transition(PresenceEvent::Appeared, "pc-test", 1_000)
+        .unwrap();
+    drop(first);
+
+    // Each detector restart builds new sessions; the hub and the phone remember ids they alerted.
+    let mut second = CaptchaSessions::with_ids(ids.clone());
+    let two = second
+        .transition(PresenceEvent::Appeared, "pc-test", 2_000)
+        .unwrap();
+
+    assert!(one.session_id > 1_800_000_000_000);
+    assert!(two.session_id > one.session_id);
+}
+
+#[test]
+fn frame_ids_stay_within_the_phone_contract() {
+    use super::session::FrameIds;
+
+    let frames = FrameIds::default();
+    assert_eq!(frames.next(), 1);
+    assert_eq!(frames.clone().next(), 2);
+}

@@ -337,3 +337,55 @@ fn action_queue_is_bounded() {
 
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn stopping_a_faulted_macro_recovers_once_input_is_released() {
+    let backend = FakeBackend {
+        action_delay: Duration::from_millis(50),
+        ..FakeBackend::default()
+    };
+    let mut engine = MacroEngine::new(
+        definition(vec![
+            MacroAction::Key {
+                key: Key::A,
+                pressed: true,
+            },
+            MacroAction::Delay {
+                duration_ms: 60_000,
+            },
+        ]),
+        Box::new(backend),
+    );
+    engine.start().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), engine.pause())
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.state(), MacroState::Faulted);
+
+    assert!(engine.shutdown().await.is_ok());
+    assert_eq!(engine.state(), MacroState::Stopped);
+    assert!(MobileInputGate::typing_allowed(engine.state()));
+}
+
+#[tokio::test]
+async fn stopping_stays_faulted_while_input_cannot_be_released() {
+    let backend = FakeBackend {
+        fail_release: true,
+        ..FakeBackend::default()
+    };
+    let mut engine = MacroEngine::new(
+        definition(vec![MacroAction::Delay {
+            duration_ms: 60_000,
+        }]),
+        Box::new(backend),
+    );
+    engine.start().await.unwrap();
+    assert!(engine.pause().await.is_err());
+
+    assert!(engine.shutdown().await.is_err());
+    assert_eq!(engine.state(), MacroState::Faulted);
+    assert!(!MobileInputGate::typing_allowed(engine.state()));
+}
