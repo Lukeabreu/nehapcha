@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     audio::player::{AlertAudio, RodioAudio},
-    captcha::session::{CaptchaEvent, CaptchaEventKind},
+    captcha::session::{CaptchaEvent, CaptchaEventKind, FrameIds, SessionIds},
     config::{
         self, AppConfig, CaptureMode, Locale,
         model::{MAX_STREAM_FPS, MAX_VOLUME, MIN_INTERVAL_MS, is_valid_hotkey},
@@ -299,6 +299,8 @@ struct Inner {
     whatsapp: Option<Arc<WhatsAppNotifier>>,
     audio: Mutex<AudioSlot>,
     detector: Mutex<DetectorSlot>,
+    session_ids: SessionIds,
+    frame_ids: FrameIds,
     monitor_tx: mpsc::UnboundedSender<(u64, MonitorMessage)>,
     hotkey: Mutex<Option<HotkeyListener>>,
     hotkey_error: Mutex<Option<String>>,
@@ -481,6 +483,8 @@ impl AppState {
                         last_error: None,
                     },
                 }),
+                session_ids: SessionIds::starting_after(now_ms()),
+                frame_ids: FrameIds::default(),
                 monitor_tx,
                 hotkey: Mutex::new(None),
                 hotkey_error: Mutex::new(None),
@@ -862,6 +866,8 @@ impl AppState {
                     interval_ms: config.capture.interval_ms,
                     stream_fps: config.mobile.stream_fps,
                     host_name: self.inner.host_name.clone(),
+                    session_ids: self.inner.session_ids.clone(),
+                    frame_ids: self.inner.frame_ids.clone(),
                 },
                 self.inner.mobile.clone(),
                 self.inner.monitor_tx.clone(),

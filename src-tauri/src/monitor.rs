@@ -11,7 +11,7 @@ use image::GrayImage;
 use tokio::sync::mpsc;
 
 use crate::{
-    captcha::session::{CaptchaEvent, CaptchaEventKind},
+    captcha::session::{CaptchaEvent, CaptchaEventKind, FrameIds, SessionIds},
     capture::{CaptureSource, Frame},
     config::model::CaptureMode,
     detection::{
@@ -33,6 +33,8 @@ pub struct MonitorSettings {
     pub interval_ms: u64,
     pub stream_fps: u32,
     pub host_name: String,
+    pub session_ids: SessionIds,
+    pub frame_ids: FrameIds,
 }
 
 #[derive(Debug)]
@@ -119,8 +121,9 @@ fn run(
         Box::new(TemplateMatcher::default()),
         anchor,
         settings.host_name.clone(),
-    );
-    let mut frame_id: u64 = 0;
+    )
+    .with_session_ids(settings.session_ids.clone());
+    let frame_ids = settings.frame_ids.clone();
     let mut active = false;
     let mut failure: Option<String> = None;
     loop {
@@ -135,14 +138,12 @@ fn run(
                     && let Some(mobile) = mobile.as_ref()
                     && mobile.has_viewers()
                     && let Some((frame, rect)) = crop.as_ref()
+                    && let Err(error) = mobile.publish_live_at(frame_ids.next(), frame, *rect)
                 {
-                    frame_id = frame_id.saturating_add(1);
-                    if let Err(error) = mobile.publish_live_at(frame_id, frame, *rect) {
-                        out(MonitorMessage::MobileFailed(error.to_string()));
-                    }
+                    out(MonitorMessage::MobileFailed(error.to_string()));
                 }
                 for event in events {
-                    frame_id = frame_id.saturating_add(1);
+                    let frame_id = frame_ids.next();
                     active = event.kind == CaptchaEventKind::Appeared;
                     // The phone hears about the captcha before anything else so its frame ids stay
                     // in order with the live frames published from this thread.

@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use serde::{Deserialize, Serialize};
 
 use crate::detection::watcher::PresenceEvent;
@@ -27,13 +32,56 @@ struct ActiveSession {
     expires_at_ms: u64,
 }
 
+/// Hands out session ids for the life of the process, so a restarted detector never repeats
+/// one the notification hub or a phone has already seen.
+#[derive(Debug, Clone, Default)]
+pub struct SessionIds(Arc<AtomicU64>);
+
+impl SessionIds {
+    /// Seeding with the start time keeps ids from the previous run of the app out of reach.
+    pub fn starting_after(last: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(last)))
+    }
+
+    pub fn next(&self) -> u64 {
+        let previous = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
+                Some(id.checked_add(1).unwrap_or(1))
+            })
+            .unwrap_or_default();
+        previous.checked_add(1).unwrap_or(1)
+    }
+}
+
+/// Frame ids shared by every detector of the process; the phone contract caps them at `u32`.
+#[derive(Debug, Clone, Default)]
+pub struct FrameIds(Arc<AtomicU64>);
+
+impl FrameIds {
+    pub fn next(&self) -> u64 {
+        let limit = u64::from(u32::MAX);
+        let previous = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
+                Some(id.saturating_add(1).min(limit))
+            })
+            .unwrap_or_default();
+        previous.saturating_add(1).min(limit)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CaptchaSessions {
-    next_id: u64,
+    ids: SessionIds,
     active: Option<ActiveSession>,
 }
 
 impl CaptchaSessions {
+    pub fn with_ids(ids: SessionIds) -> Self {
+        Self { ids, active: None }
+    }
+
     pub fn transition(
         &mut self,
         event: PresenceEvent,
@@ -45,9 +93,8 @@ impl CaptchaSessions {
                 if self.active.is_some() {
                     return None;
                 }
-                self.next_id = self.next_id.checked_add(1).unwrap_or(1);
                 let session = ActiveSession {
-                    id: self.next_id,
+                    id: self.ids.next(),
                     expires_at_ms: occurred_at_ms.saturating_add(CAPTCHA_TTL_MS),
                 };
                 let event = CaptchaEvent {

@@ -1,7 +1,7 @@
 use image::GrayImage;
 
 use crate::{
-    captcha::session::{CaptchaEvent, CaptchaSessions},
+    captcha::session::{CaptchaEvent, CaptchaSessions, SessionIds},
     capture::{CaptureError, CaptureSource, Frame},
 };
 
@@ -99,6 +99,11 @@ impl Watcher {
             last_frame: None,
             last_match: None,
         }
+    }
+
+    pub fn with_session_ids(mut self, ids: SessionIds) -> Self {
+        self.sessions = CaptchaSessions::with_ids(ids);
+        self
     }
 
     pub fn tick(&mut self, now_ms: u64) -> Result<Vec<CaptchaEvent>, CaptureError> {
