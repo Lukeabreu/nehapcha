@@ -135,6 +135,9 @@ jobs:
             echo "OPENCV_LINK_LIBS=$world"
             echo "OPENCV_DLL=$(cygpath -w "$dll")"
             echo "LIBCLANG_PATH=$(cygpath -w "$llvm")"
+            # The runner's MSVC STL demands Clang 22; the binding generator only parses
+            # headers, so the version check can be waived for it.
+            echo "OPENCV_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           } >> "$GITHUB_ENV"
           # The test binaries load the OpenCV DLL from PATH.
           cygpath -w "$root/x64/vc16/bin" >> "$GITHUB_PATH"
