@@ -381,6 +381,8 @@ async fn reconnect_uses_current_interactive_state_in_captcha_snapshot() {
                 height: 1,
                 gray: vec![0],
                 captured_at_ms: 1_000,
+                origin_x: 0,
+                origin_y: 0,
             },
             1_000,
         )
@@ -502,6 +504,8 @@ async fn click_never_executes_after_macro_starts() {
                 height: 1,
                 gray: vec![0],
                 captured_at_ms: 1_000,
+                origin_x: 0,
+                origin_y: 0,
             },
             1_000,
         )
@@ -535,6 +539,8 @@ fn gray_frame(width: u32, height: u32, gray: Vec<u8>) -> crate::capture::Frame {
         height,
         gray,
         captured_at_ms: 1_000,
+        origin_x: 0,
+        origin_y: 0,
     }
 }
 

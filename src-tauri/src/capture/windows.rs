@@ -6,7 +6,7 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, LPARAM, RECT},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
             DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetWindowDC, HGDIOBJ, ReleaseDC,
@@ -15,10 +15,13 @@ use windows::{
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::{FindWindowW, GetWindowRect, IsIconic, PW_RENDERFULLCONTENT},
+            WindowsAndMessaging::{
+                EnumWindows, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible,
+                PW_RENDERFULLCONTENT,
+            },
         },
     },
-    core::{Error, PCWSTR},
+    core::{BOOL, Error},
 };
 use xcap::Monitor;
 
@@ -57,10 +60,40 @@ impl WindowsCapture {
         });
     }
 
+    /// The first visible top-level window whose title contains `title`, case ignored: the same
+    /// rule the macro and the phone use for the target window.
     fn find_window(title: &str) -> Result<HWND, CaptureError> {
-        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-        unsafe { FindWindowW(None, PCWSTR(title.as_ptr())) }
-            .map_err(|_| CaptureError::Unavailable("window not found"))
+        struct Search {
+            needle: String,
+            found: Option<HWND>,
+        }
+
+        unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+            let search = unsafe { &mut *(data.0 as *mut Search) };
+            if !unsafe { IsWindowVisible(window) }.as_bool() {
+                return BOOL(1);
+            }
+            let mut text = [0_u16; 512];
+            let length = unsafe { GetWindowTextW(window, &mut text) };
+            if length <= 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&text[..length as usize]).to_lowercase();
+            if title.contains(&search.needle) {
+                search.found = Some(window);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut search = Search {
+            needle: title.to_lowercase(),
+            found: None,
+        };
+        let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+        search
+            .found
+            .ok_or(CaptureError::Unavailable("window not found"))
     }
 
     fn capture_monitor(index: usize) -> Result<Frame, CaptureError> {
@@ -70,6 +103,12 @@ impl WindowsCapture {
             .ok_or(CaptureError::Unavailable("monitor not found"))?;
         let image = monitor
             .capture_image()
+            .map_err(|error| CaptureError::Failed(error.to_string()))?;
+        let origin_x = monitor
+            .x()
+            .map_err(|error| CaptureError::Failed(error.to_string()))?;
+        let origin_y = monitor
+            .y()
             .map_err(|error| CaptureError::Failed(error.to_string()))?;
         let gray = image
             .as_raw()
@@ -83,6 +122,8 @@ impl WindowsCapture {
             height: image.height(),
             gray,
             captured_at_ms: now_ms(),
+            origin_x,
+            origin_y,
         })
     }
 
@@ -156,6 +197,8 @@ impl WindowsCapture {
                     height: height as u32,
                     gray,
                     captured_at_ms: now_ms(),
+                    origin_x: rect.left,
+                    origin_y: rect.top,
                 })
             })();
             SelectObject(memory_dc, previous);

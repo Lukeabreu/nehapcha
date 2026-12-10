@@ -38,6 +38,8 @@ fn frame_with_anchor_at(scale: f32, x: i64, y: i64) -> (Frame, GrayImage, i32, i
             height: 500,
             gray: frame.into_raw(),
             captured_at_ms: 1_000,
+            origin_x: 0,
+            origin_y: 0,
         },
         anchor,
         x as i32,
@@ -145,12 +147,16 @@ fn matcher_rejects_flat_and_unrelated_frames() {
         height: 400,
         gray: vec![128; 160_000],
         captured_at_ms: 0,
+        origin_x: 0,
+        origin_y: 0,
     };
     let unrelated = Frame {
         width: 400,
         height: 400,
         gray: (0..160_000).map(|index| (index % 251) as u8).collect(),
         captured_at_ms: 0,
+        origin_x: 0,
+        origin_y: 0,
     };
 
     let mut matcher = TemplateMatcher::default();
@@ -236,6 +242,8 @@ fn fake_frame(timestamp: u64) -> Frame {
         height: 10,
         gray: vec![0; 100],
         captured_at_ms: timestamp,
+        origin_x: 0,
+        origin_y: 0,
     }
 }
 

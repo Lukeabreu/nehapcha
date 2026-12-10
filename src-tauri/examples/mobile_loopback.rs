@@ -94,6 +94,8 @@ fn synthetic_frame(tick: u64) -> Frame {
         height: HEIGHT,
         gray,
         captured_at_ms: unix_ms(),
+        origin_x: 0,
+        origin_y: 0,
     }
 }
 

@@ -9,6 +9,9 @@ pub struct Frame {
     pub height: u32,
     pub gray: Vec<u8>,
     pub captured_at_ms: u64,
+    /// Screen position of the frame's top-left pixel, so taps and clicks land on the screen.
+    pub origin_x: i32,
+    pub origin_y: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

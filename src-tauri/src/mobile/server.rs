@@ -32,7 +32,7 @@ use tokio_tungstenite::{
 use crate::{
     captcha::session::{CaptchaEvent, CaptchaEventKind},
     capture::Frame,
-    detection::geometry::Rect,
+    detection::geometry::{Placement, Rect},
     input::model::{InputBackend, InputError, Key, MouseButton},
     macro_engine::{
         engine::MacroEngine,
@@ -195,7 +195,7 @@ struct SessionState {
     frame_id: u64,
     placed_since: u64,
     expires_at_ms: u64,
-    rect: Rect,
+    placement: Placement,
     width: u32,
     height: u32,
     latest_frame: Option<OutgoingFrame>,
@@ -211,7 +211,7 @@ impl SessionState {
             frame_id: 0,
             placed_since: 0,
             expires_at_ms: 0,
-            rect: Rect::new(0, 0, 0, 0),
+            placement: Placement::from_dialog(Rect::new(0, 0, 0, 0)),
             width: 0,
             height: 0,
             latest_frame: None,
@@ -507,26 +507,21 @@ impl MobileServer {
         frame: &Frame,
         now_ms: u64,
     ) -> Result<(), MobileError> {
-        self.publish_appeared_at(
-            frame_id,
-            frame,
-            Rect::new(0, 0, frame.width, frame.height),
-            now_ms,
-        )
+        self.publish_appeared_at(frame_id, frame, whole_frame(frame), now_ms)
     }
 
     pub fn publish_appeared_at(
         &self,
         frame_id: u64,
         frame: &Frame,
-        rect: Rect,
+        placement: Placement,
         now_ms: u64,
     ) -> Result<(), MobileError> {
         self.begin_session(
             |previous| previous.checked_add(1).unwrap_or(1),
             frame_id,
             frame,
-            rect,
+            placement,
             now_ms.saturating_add(CAPTCHA_TTL_MS),
         )?;
         lock(&self.shared.metrics).record_publish(now_ms.saturating_sub(frame.captured_at_ms));
@@ -542,19 +537,14 @@ impl MobileServer {
         if !lock(&self.shared.session).active {
             return self.publish_appeared(frame_id, frame, now_ms);
         }
-        self.publish_updated_at(
-            frame_id,
-            frame,
-            Rect::new(0, 0, frame.width, frame.height),
-            now_ms,
-        )
+        self.publish_updated_at(frame_id, frame, whole_frame(frame), now_ms)
     }
 
     pub fn publish_updated_at(
         &self,
         frame_id: u64,
         frame: &Frame,
-        rect: Rect,
+        placement: Placement,
         now_ms: u64,
     ) -> Result<(), MobileError> {
         let limit = self.frame_limit().unwrap_or(DEFAULT_MAX_MESSAGE);
@@ -572,7 +562,7 @@ impl MobileServer {
                 &mut session,
                 frame_id,
                 frame,
-                rect,
+                placement,
                 jpeg,
                 FrameKind::Updated,
             );
@@ -582,14 +572,14 @@ impl MobileServer {
     }
 
     pub fn publish_live(&self, frame_id: u64, frame: &Frame) -> Result<bool, MobileError> {
-        self.publish_live_at(frame_id, frame, Rect::new(0, 0, frame.width, frame.height))
+        self.publish_live_at(frame_id, frame, whole_frame(frame))
     }
 
     pub fn publish_live_at(
         &self,
         frame_id: u64,
         frame: &Frame,
-        rect: Rect,
+        placement: Placement,
     ) -> Result<bool, MobileError> {
         let hash = FrameDedup::hash(&frame.gray);
         let (session_id, revision) = {
@@ -621,7 +611,7 @@ impl MobileServer {
                 &mut session,
                 frame_id,
                 frame,
-                rect,
+                placement,
                 jpeg,
                 FrameKind::Updated,
             );
@@ -676,22 +666,19 @@ impl MobileServer {
         frame_id: u64,
         frame: Option<&Frame>,
     ) -> Result<(), MobileError> {
-        let rect = frame.map(|frame| Rect::new(0, 0, frame.width, frame.height));
-        self.publish_event_at(
-            event,
-            frame_id,
-            frame,
-            rect.unwrap_or(Rect::new(0, 0, 0, 0)),
-        )
+        let placement = frame
+            .map(whole_frame)
+            .unwrap_or_else(|| Placement::from_dialog(Rect::new(0, 0, 0, 0)));
+        self.publish_event_at(event, frame_id, frame, placement)
     }
 
-    /// Like `publish_event`, with `rect` placing the frame on the screen for taps and clicks.
+    /// Like `publish_event`, with `placement` putting the dialog on the screen for taps and clicks.
     pub fn publish_event_at(
         &self,
         event: &CaptchaEvent,
         frame_id: u64,
         frame: Option<&Frame>,
-        rect: Rect,
+        placement: Placement,
     ) -> Result<(), MobileError> {
         match event.kind {
             CaptchaEventKind::Appeared => {
@@ -705,7 +692,7 @@ impl MobileServer {
                     |_| event.session_id,
                     frame_id,
                     frame,
-                    rect,
+                    placement,
                     event.expires_at_ms,
                 )
             }
@@ -721,7 +708,7 @@ impl MobileServer {
         session_id: impl FnOnce(u64) -> u64,
         frame_id: u64,
         frame: &Frame,
-        rect: Rect,
+        placement: Placement,
         expires_at_ms: u64,
     ) -> Result<(), MobileError> {
         let limit = self.registered_limit();
@@ -734,7 +721,7 @@ impl MobileServer {
         session.frame_id = frame_id;
         session.placed_since = frame_id;
         session.expires_at_ms = expires_at_ms;
-        session.rect = rect;
+        session.placement = placement;
         session.width = frame.width;
         session.height = frame.height;
         session.latest_frame = None;
@@ -749,7 +736,7 @@ impl MobileServer {
                 &mut session,
                 frame_id,
                 frame,
-                rect,
+                placement,
                 jpeg,
                 FrameKind::Appeared,
             ),
@@ -763,16 +750,16 @@ impl MobileServer {
         session: &mut SessionState,
         frame_id: u64,
         frame: &Frame,
-        rect: Rect,
+        placement: Placement,
         jpeg: Vec<u8>,
         kind: FrameKind,
     ) {
         session.revision = session.revision.wrapping_add(1);
-        if session.rect != rect {
+        if session.placement != placement {
             session.placed_since = frame_id;
         }
         session.frame_id = frame_id;
-        session.rect = rect;
+        session.placement = placement;
         session.width = frame.width;
         session.height = frame.height;
         let Ok(header) = FrameHeader::new(
@@ -1316,7 +1303,7 @@ fn validate_command(
     shared: &Arc<Shared>,
     requested_session: Option<u64>,
     command_frame: u64,
-) -> Result<Rect, MobileError> {
+) -> Result<Placement, MobileError> {
     let session = lock(&shared.session);
     if !shared.interactive.load(Ordering::Acquire) {
         return Err(MobileError::Rejected(RelayStatus::StreamOff));
@@ -1342,7 +1329,7 @@ fn validate_command(
         command_frame,
     )
     .map_err(MobileError::Rejected)?;
-    Ok(session.rect)
+    Ok(session.placement)
 }
 
 fn emit_input(
@@ -1350,9 +1337,9 @@ fn emit_input(
     input: &mut Box<dyn InputBackend>,
     requested_session: Option<u64>,
     command_frame: u64,
-    operation: impl FnOnce(&mut Box<dyn InputBackend>, Rect) -> Result<(), InputError>,
+    operation: impl FnOnce(&mut Box<dyn InputBackend>, Placement) -> Result<(), InputError>,
 ) -> Result<(), MobileError> {
-    let rect = validate_command(shared, requested_session, command_frame)?;
+    let placement = validate_command(shared, requested_session, command_frame)?;
     if let Some(target) = read(&shared.target_window).as_deref() {
         let focused = input
             .foreground_window_title()?
@@ -1361,7 +1348,7 @@ fn emit_input(
             return Err(MobileError::Rejected(RelayStatus::NotFocused));
         }
     }
-    operation(input, rect)?;
+    operation(input, placement)?;
     Ok(())
 }
 
@@ -1417,10 +1404,7 @@ impl MobileCommand {
                     .and_then(Value::as_str)
                     .ok_or(())?
                     .trim();
-                if text.is_empty()
-                    || text.chars().count() > MAX_ANSWER
-                    || text.contains(['\0', '\r', '\n'])
-                {
+                if text.is_empty() || text.chars().count() > MAX_ANSWER || !typeable(text) {
                     return Err(());
                 }
                 Ok(Self::Answer {
@@ -1462,12 +1446,7 @@ impl MobileCommand {
             Some("confirm") => Ok(Self::Confirm { frame_id }),
             Some("text") => {
                 let text = message.get("text").and_then(Value::as_str).ok_or(())?;
-                if text.is_empty()
-                    || text.chars().count() > MAX_LIVE_TEXT
-                    || text
-                        .chars()
-                        .any(|character| character < ' ' || character == '\x7f')
-                {
+                if text.is_empty() || text.chars().count() > MAX_LIVE_TEXT || !typeable(text) {
                     return Err(());
                 }
                 Ok(Self::Text {
@@ -1510,6 +1489,13 @@ impl MobileCommand {
     ) -> Result<(), MobileError> {
         match self {
             Self::Answer { text, .. } => {
+                click_at(
+                    shared,
+                    input,
+                    requested_session,
+                    command_frame,
+                    |placement| placement.input,
+                )?;
                 emit_input(
                     shared,
                     input,
@@ -1541,32 +1527,13 @@ impl MobileCommand {
                 type_text(shared, input, requested_session, command_frame, &text)?;
                 tap(shared, input, requested_session, command_frame, Key::Enter)
             }
-            Self::Click { x, y, .. } => {
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, rect| {
-                        let (x, y) = absolute_point(rect, x, y);
-                        input.mouse_move(x, y, false)
-                    },
-                )?;
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.mouse_down(MouseButton::Left),
-                )?;
-                emit_input(
-                    shared,
-                    input,
-                    requested_session,
-                    command_frame,
-                    |input, _| input.mouse_up(MouseButton::Left),
-                )
-            }
+            Self::Click { x, y, .. } => click_at(
+                shared,
+                input,
+                requested_session,
+                command_frame,
+                |placement| absolute_point(placement.rect, x, y),
+            ),
             Self::Drag { points, .. } => {
                 let first = &points[0];
                 emit_input(
@@ -1574,8 +1541,8 @@ impl MobileCommand {
                     input,
                     requested_session,
                     command_frame,
-                    |input, rect| {
-                        let (x, y) = absolute_point(rect, first.x, first.y);
+                    |input, placement| {
+                        let (x, y) = absolute_point(placement.rect, first.x, first.y);
                         input.mouse_move(x, y, false)
                     },
                 )?;
@@ -1597,8 +1564,8 @@ impl MobileCommand {
                         input,
                         requested_session,
                         command_frame,
-                        |input, rect| {
-                            let (x, y) = absolute_point(rect, point.x, point.y);
+                        |input, placement| {
+                            let (x, y) = absolute_point(placement.rect, point.x, point.y);
                             input.mouse_move(x, y, false)
                         },
                     )?;
@@ -1611,10 +1578,20 @@ impl MobileCommand {
                     |input, _| input.mouse_up(MouseButton::Left),
                 )
             }
-            Self::FocusInput { .. } => Ok(()),
-            Self::Confirm { .. } => {
-                tap(shared, input, requested_session, command_frame, Key::Enter)
-            }
+            Self::FocusInput { .. } => click_at(
+                shared,
+                input,
+                requested_session,
+                command_frame,
+                |placement| placement.input,
+            ),
+            Self::Confirm { .. } => click_at(
+                shared,
+                input,
+                requested_session,
+                command_frame,
+                |placement| placement.confirm,
+            ),
             Self::Text { text, .. } => {
                 type_text(shared, input, requested_session, command_frame, &text)
             }
@@ -1638,6 +1615,49 @@ fn absolute_point(rect: Rect, x: f64, y: f64) -> (i32, i32) {
     (
         rect.x + (x * f64::from(width)).round() as i32,
         rect.y + (y * f64::from(height)).round() as i32,
+    )
+}
+
+fn whole_frame(frame: &Frame) -> Placement {
+    Placement::from_dialog(Rect::new(
+        frame.origin_x,
+        frame.origin_y,
+        frame.width,
+        frame.height,
+    ))
+}
+
+/// Moves to the screen point `at` picks from the current placement, then clicks there.
+fn click_at(
+    shared: &Arc<Shared>,
+    input: &mut Box<dyn InputBackend>,
+    requested_session: Option<u64>,
+    command_frame: u64,
+    at: impl Fn(&Placement) -> (i32, i32),
+) -> Result<(), MobileError> {
+    emit_input(
+        shared,
+        input,
+        requested_session,
+        command_frame,
+        |input, placement| {
+            let (x, y) = at(&placement);
+            input.mouse_move(x, y, false)
+        },
+    )?;
+    emit_input(
+        shared,
+        input,
+        requested_session,
+        command_frame,
+        |input, _| input.mouse_down(MouseButton::Left),
+    )?;
+    emit_input(
+        shared,
+        input,
+        requested_session,
+        command_frame,
+        |input, _| input.mouse_up(MouseButton::Left),
     )
 }
 
@@ -1698,6 +1718,13 @@ fn type_text(
         }
     }
     Ok(())
+}
+
+/// Checked before any input so a text with a character that has no key never clears the field
+/// and stops halfway.
+fn typeable(text: &str) -> bool {
+    text.chars()
+        .all(|character| key_for_character(character).is_some())
 }
 
 fn key_for_character(character: char) -> Option<(Key, bool)> {

@@ -15,7 +15,7 @@ use crate::{
     capture::{CaptureSource, Frame},
     config::model::CaptureMode,
     detection::{
-        geometry::Rect,
+        geometry::{DIALOG, Placement, Rect},
         matcher::{Match, TemplateMatcher},
         watcher::Watcher,
     },
@@ -23,8 +23,6 @@ use crate::{
 };
 
 const ANCHOR_PNG: &[u8] = include_bytes!("../../assets/daeva-anchor.png");
-/// The captcha dialog relative to the anchor's top-left corner, at scale 1.
-const DIALOG: [i32; 4] = [-45, -4, 250, 270];
 
 #[derive(Debug, Clone)]
 pub struct MonitorSettings {
@@ -137,8 +135,8 @@ fn run(
                     && active
                     && let Some(mobile) = mobile.as_ref()
                     && mobile.has_viewers()
-                    && let Some((frame, rect)) = crop.as_ref()
-                    && let Err(error) = mobile.publish_live_at(frame_ids.next(), frame, *rect)
+                    && let Some((frame, placement)) = crop.as_ref()
+                    && let Err(error) = mobile.publish_live_at(frame_ids.next(), frame, *placement)
                 {
                     out(MonitorMessage::MobileFailed(error.to_string()));
                 }
@@ -149,8 +147,8 @@ fn run(
                     // in order with the live frames published from this thread.
                     if let Some(mobile) = mobile.as_ref() {
                         let published = match (&crop, event.kind) {
-                            (Some((frame, rect)), _) => {
-                                mobile.publish_event_at(&event, frame_id, Some(frame), *rect)
+                            (Some((frame, placement)), _) => {
+                                mobile.publish_event_at(&event, frame_id, Some(frame), *placement)
                             }
                             (None, CaptchaEventKind::Gone) => {
                                 mobile.publish_event(&event, frame_id, None)
@@ -207,8 +205,9 @@ fn make_capture(_settings: &MonitorSettings) -> Result<Box<dyn CaptureSource>, S
     Err("screen capture is only available on Windows".to_owned())
 }
 
-/// The dialog around the last anchor match, cut from the last frame, and where it sits in it.
-fn dialog_crop(watcher: &Watcher) -> Option<(Frame, Rect)> {
+/// The dialog around the last anchor match, cut from the last frame, and where it and its
+/// controls sit on the screen.
+fn dialog_crop(watcher: &Watcher) -> Option<(Frame, Placement)> {
     let frame = watcher.last_frame()?;
     let found = watcher.last_match()?;
     let rect = dialog_rect(frame, found)?;
@@ -221,17 +220,30 @@ fn dialog_crop(watcher: &Watcher) -> Option<(Frame, Rect)> {
         rect.height,
     )
     .to_image();
+    let screen = Rect::new(
+        rect.x.checked_add(frame.origin_x)?,
+        rect.y.checked_add(frame.origin_y)?,
+        rect.width,
+        rect.height,
+    );
+    let anchor = (
+        found.x.checked_add(frame.origin_x)?,
+        found.y.checked_add(frame.origin_y)?,
+    );
     Some((
         Frame {
             width: rect.width,
             height: rect.height,
             gray: cropped.into_raw(),
             captured_at_ms: frame.captured_at_ms,
+            origin_x: screen.x,
+            origin_y: screen.y,
         },
-        rect,
+        Placement::from_anchor(screen, anchor, found.scale),
     ))
 }
 
+/// The dialog inside `frame`, in frame pixels, clipped to the frame.
 fn dialog_rect(frame: &Frame, found: Match) -> Option<Rect> {
     let scaled = |value: i32| (value as f32 * found.scale).round() as i64;
     let left = (i64::from(found.x) + scaled(DIALOG[0])).max(0);
