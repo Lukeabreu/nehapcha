@@ -44,13 +44,7 @@ impl SessionIds {
     }
 
     pub fn next(&self) -> u64 {
-        let previous = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
-                Some(id.checked_add(1).unwrap_or(1))
-            })
-            .unwrap_or_default();
-        previous.checked_add(1).unwrap_or(1)
+        self.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1)
     }
 }
 
@@ -60,14 +54,8 @@ pub struct FrameIds(Arc<AtomicU64>);
 
 impl FrameIds {
     pub fn next(&self) -> u64 {
-        let limit = u64::from(u32::MAX);
-        let previous = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
-                Some(id.saturating_add(1).min(limit))
-            })
-            .unwrap_or_default();
-        previous.saturating_add(1).min(limit)
+        let next = self.0.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        next.min(u64::from(u32::MAX))
     }
 }
 
