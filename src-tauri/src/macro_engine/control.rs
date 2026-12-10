@@ -4,14 +4,13 @@
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use crate::input::model::InputBackend;
+pub use crate::input::model::SharedInput;
 
 use super::{
     engine::{MacroEngine, MacroStateReader},
     model::MacroState,
     scheduler::{MacroAck, MacroError},
 };
-
-pub type SharedInput = Arc<Mutex<Box<dyn InputBackend>>>;
 
 /// A macro request. Desktop, hotkey and phone go through the same gate, so a start never races
 /// a phone command.

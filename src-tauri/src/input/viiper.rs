@@ -8,6 +8,8 @@ use viiper_client::{
     },
 };
 
+use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
 use super::{
     model::{InputBackend, InputError, Key, MouseButton},
     send_input::foreground_window_title,
@@ -18,8 +20,7 @@ pub struct ViiperBackend {
     bus_id: u32,
     keyboard_id: String,
     mouse_id: String,
-    keyboard_stream: DeviceStream,
-    mouse_stream: DeviceStream,
+    streams: Option<(DeviceStream, DeviceStream)>,
     keys: BTreeSet<Key>,
     buttons: BTreeSet<MouseButton>,
 }
@@ -29,6 +30,7 @@ impl ViiperBackend {
         Self::connect_with_password(addr, None)
     }
 
+    /// Creates a bus of its own with a keyboard and a mouse; `close` or dropping removes it.
     pub fn connect_with_password(
         addr: SocketAddr,
         password: Option<String>,
@@ -37,49 +39,38 @@ impl ViiperBackend {
             Some(password) => ViiperClient::new_with_password(addr, password),
             None => ViiperClient::new(addr),
         };
-        let bus_id = match client.bus_list().map_err(viiper_error)? {
-            response if response.buses.is_empty() => {
-                client.bus_create(None).map_err(viiper_error)?.bus_id
-            }
-            response => response.buses[0],
+        let bus_id = client.bus_create(None).map_err(viiper_error)?.bus_id;
+        let remove_bus = |error: viiper_client::ViiperError| {
+            let _ = client.bus_remove(Some(bus_id));
+            viiper_error(error)
         };
         let keyboard = client
             .bus_device_add(bus_id, &device_request("keyboard"))
-            .map_err(viiper_error)?;
-        let mouse = match client.bus_device_add(bus_id, &device_request("mouse")) {
-            Ok(mouse) => mouse,
-            Err(error) => {
-                let _ = client.bus_device_remove(bus_id, Some(&keyboard.dev_id));
-                return Err(viiper_error(error));
-            }
-        };
-        let keyboard_stream = match client.connect_device(bus_id, &keyboard.dev_id) {
-            Ok(stream) => stream,
-            Err(error) => {
-                let _ = client.bus_device_remove(bus_id, Some(&keyboard.dev_id));
-                let _ = client.bus_device_remove(bus_id, Some(&mouse.dev_id));
-                return Err(viiper_error(error));
-            }
-        };
-        let mouse_stream = match client.connect_device(bus_id, &mouse.dev_id) {
-            Ok(stream) => stream,
-            Err(error) => {
-                drop(keyboard_stream);
-                let _ = client.bus_device_remove(bus_id, Some(&keyboard.dev_id));
-                let _ = client.bus_device_remove(bus_id, Some(&mouse.dev_id));
-                return Err(viiper_error(error));
-            }
-        };
+            .map_err(remove_bus)?;
+        let mouse = client
+            .bus_device_add(bus_id, &device_request("mouse"))
+            .map_err(remove_bus)?;
+        let keyboard_stream = client
+            .connect_device(bus_id, &keyboard.dev_id)
+            .map_err(remove_bus)?;
+        let mouse_stream = client
+            .connect_device(bus_id, &mouse.dev_id)
+            .map_err(remove_bus)?;
         Ok(Self {
             client,
             bus_id,
             keyboard_id: keyboard.dev_id,
             mouse_id: mouse.dev_id,
-            keyboard_stream,
-            mouse_stream,
+            streams: Some((keyboard_stream, mouse_stream)),
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
         })
+    }
+
+    fn streams(&mut self) -> Result<&mut (DeviceStream, DeviceStream), InputError> {
+        self.streams
+            .as_mut()
+            .ok_or_else(|| InputError::Backend("the VIIPER devices were closed".to_owned()))
     }
 
     fn send_keyboard(&mut self) -> Result<(), InputError> {
@@ -98,7 +89,7 @@ impl ViiperBackend {
             count: keys.len() as u8,
             keys,
         };
-        self.keyboard_stream.send(&report).map_err(viiper_error)
+        self.streams()?.0.send(&report).map_err(viiper_error)
     }
 
     fn send_mouse(&mut self, dx: i16, dy: i16) -> Result<(), InputError> {
@@ -113,7 +104,7 @@ impl ViiperBackend {
             wheel: 0,
             pan: 0,
         };
-        self.mouse_stream.send(&report).map_err(viiper_error)
+        self.streams()?.1.send(&report).map_err(viiper_error)
     }
 }
 
@@ -147,10 +138,11 @@ impl InputBackend for ViiperBackend {
     }
 
     fn mouse_move(&mut self, x: i32, y: i32, relative: bool) -> Result<(), InputError> {
+        self.streams()?;
         if !relative {
-            return Err(InputError::Unsupported(
-                "VIIPER mice support relative movement only".to_owned(),
-            ));
+            // A VIIPER mouse only moves by deltas, so the cursor is placed the way the old app did.
+            return unsafe { SetCursorPos(x, y) }
+                .map_err(|error| InputError::Backend(error.to_string()));
         }
         let mut remaining_x = i64::from(x);
         let mut remaining_y = i64::from(y);
@@ -165,15 +157,18 @@ impl InputBackend for ViiperBackend {
     }
 
     fn release_all(&mut self) -> Result<(), InputError> {
+        let Some((keyboard_stream, mouse_stream)) = self.streams.as_mut() else {
+            return Ok(());
+        };
         let mut first_error = None;
         let keyboard_report = KeyboardInput::default();
-        if let Err(error) = self.keyboard_stream.send(&keyboard_report) {
+        if let Err(error) = keyboard_stream.send(&keyboard_report) {
             first_error = Some(viiper_error(error));
         } else {
             self.keys.clear();
         }
         let mouse_report = MouseInput::default();
-        if let Err(error) = self.mouse_stream.send(&mouse_report) {
+        if let Err(error) = mouse_stream.send(&mouse_report) {
             if first_error.is_none() {
                 first_error = Some(viiper_error(error));
             }
@@ -187,6 +182,7 @@ impl InputBackend for ViiperBackend {
     }
 
     fn health(&mut self) -> Result<(), InputError> {
+        self.streams()?;
         self.client.ping().map_err(viiper_error)?;
         Ok(())
     }
@@ -194,17 +190,26 @@ impl InputBackend for ViiperBackend {
     fn foreground_window_title(&mut self) -> Result<Option<String>, InputError> {
         foreground_window_title()
     }
-}
 
-impl Drop for ViiperBackend {
-    fn drop(&mut self) {
+    fn close(&mut self) {
+        if self.streams.is_none() {
+            return;
+        }
         let _ = self.release_all();
+        self.streams = None;
         let _ = self
             .client
             .bus_device_remove(self.bus_id, Some(&self.keyboard_id));
         let _ = self
             .client
             .bus_device_remove(self.bus_id, Some(&self.mouse_id));
+        let _ = self.client.bus_remove(Some(self.bus_id));
+    }
+}
+
+impl Drop for ViiperBackend {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

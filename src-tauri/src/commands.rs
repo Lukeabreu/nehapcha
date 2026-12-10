@@ -5,10 +5,11 @@ use tauri::State;
 
 use crate::{
     app_state::{
-        AppSnapshot, AppState, DetectorStatus, HealthView, MacroSnapshot, MacroStatePayload,
-        MobileView, NotificationsView, PairingView, SettingsView,
+        AppSnapshot, AppState, DetectorStatus, HealthView, InputView, MacroSnapshot,
+        MacroStatePayload, MobileView, NotificationsView, PairingView, SettingsView,
     },
     capture::MonitorInfo,
+    config::InputBackendKind,
     macro_engine::model::MacroDefinition,
     mobile::server::MacroCommand,
 };
@@ -41,6 +42,19 @@ pub fn sound_test(state: State<'_, AppState>) -> Answer<()> {
 #[tauri::command]
 pub fn sound_stop(state: State<'_, AppState>) -> Answer<()> {
     state.stop_sound()
+}
+
+#[tauri::command]
+pub fn input_get(state: State<'_, AppState>) -> InputView {
+    state.input_view()
+}
+
+#[tauri::command]
+pub async fn input_set_backend(
+    state: State<'_, AppState>,
+    backend: InputBackendKind,
+) -> Answer<InputView> {
+    state.set_input_backend(backend).await
 }
 
 #[tauri::command]

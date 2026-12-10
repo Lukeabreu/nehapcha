@@ -18,13 +18,13 @@ use crate::{
     captcha::session::{CaptchaEvent, CaptchaEventKind, FrameIds, SessionIds},
     capture::MonitorInfo,
     config::{
-        self, AppConfig, CaptureMode, Locale,
+        self, AppConfig, CaptureMode, InputBackendKind, Locale,
         model::{
             MAX_MONITOR_NAME_CHARS, MAX_STREAM_FPS, MAX_VOLUME, MIN_INTERVAL_MS, is_valid_hotkey,
         },
     },
     hotkey::HotkeyListener,
-    input::model::InputBackend,
+    input::model::{InputBackend, SharedInput, SharedInputBackend, UnavailableInput},
     macro_engine::{
         control::{MacroCommand, MacroControl},
         engine::MacroEngine,
@@ -257,6 +257,16 @@ pub struct SettingsView {
     pub stream_fps: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputView {
+    pub backend: InputBackendKind,
+    /// False off Windows, where no backend can type.
+    pub supported: bool,
+    /// Why the chosen backend is not connected; nothing types until it is fixed.
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
@@ -266,6 +276,7 @@ pub struct AppSnapshot {
     #[serde(rename = "macro")]
     pub macro_snapshot: MacroSnapshot,
     pub mobile: MobileView,
+    pub input: InputView,
     pub notifications: NotificationsView,
     pub health: Vec<HealthView>,
     pub audio_error: Option<String>,
@@ -284,6 +295,13 @@ struct AudioSlot {
     error: Option<String>,
 }
 
+struct InputSlot {
+    backend: InputBackendKind,
+    /// The VIIPER connection the macro and the phone share, while VIIPER is connected.
+    viiper: Option<SharedInput>,
+    error: Option<String>,
+}
+
 struct DetectorSlot {
     generation: u64,
     monitor: Option<Monitor>,
@@ -299,6 +317,9 @@ struct Inner {
     config_warnings: Vec<String>,
     macro_definition: Mutex<MacroDefinition>,
     macro_control: Arc<MacroControl>,
+    input: Mutex<InputSlot>,
+    /// Held while an engine is built and installed, so a macro save cannot undo an input switch.
+    input_switch: tokio::sync::Mutex<()>,
     mobile: Option<Arc<MobileServer>>,
     mobile_error: Mutex<Option<String>>,
     hub: NotificationHub,
@@ -359,10 +380,28 @@ impl AppState {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let server_config = MobileServerConfig::default();
         let host_name = server_config.name.clone();
-        let macro_control = Arc::new(MacroControl::new(
-            MacroEngine::new(definition.clone(), input_backend()),
-            Some(input_backend()),
+        let input_backend = app_config.input.backend;
+        let (input_set, input_error) = match tauri::async_runtime::spawn_blocking(move || {
+            connect_input(input_backend)
+        })
+        .await
+        {
+            Ok(Ok(set)) => (set, None),
+            Ok(Err(error)) => (InputSet::unavailable(&error), Some(error)),
+            Err(_) => {
+                let error = "the input could not be started".to_owned();
+                (InputSet::unavailable(&error), Some(error))
+            }
+        };
+        let macro_control = Arc::new(MacroControl::with_shared_input(
+            MacroEngine::new(definition.clone(), input_set.engine),
+            Some(input_set.phone),
         ));
+        let input = InputSlot {
+            backend: input_backend,
+            viiper: input_set.viiper,
+            error: input_error,
+        };
         let (mobile, mobile_error) =
             match PairedDevices::load(&data_dir.join("paired_devices.json")) {
                 Ok(devices) => {
@@ -479,6 +518,8 @@ impl AppState {
                 config_warnings,
                 macro_definition: Mutex::new(definition.clone()),
                 macro_control,
+                input: Mutex::new(input),
+                input_switch: tokio::sync::Mutex::new(()),
                 mobile,
                 mobile_error: Mutex::new(mobile_error),
                 hub,
@@ -736,6 +777,10 @@ impl AppState {
         if matches!(self.inner.macro_control.state(), MacroState::Running) {
             let _ = self.inner.macro_control.command(MacroCommand::Pause).await;
         }
+        let viiper = lock(&self.inner.input).viiper.take();
+        if let Some(viiper) = viiper {
+            let _ = tauri::async_runtime::spawn_blocking(move || close_input(&viiper)).await;
+        }
         if let Ok(mobile) = self.mobile() {
             let _ = mobile.stop().await;
         }
@@ -753,6 +798,7 @@ impl AppState {
             detector: self.detector_status(),
             macro_snapshot: self.macro_snapshot(),
             mobile: self.mobile_view(),
+            input: self.input_view(),
             notifications: self.notifications(),
             health: self.health().await,
             audio_error: lock(&self.inner.audio).error.clone(),
@@ -1004,7 +1050,8 @@ impl AppState {
         ) {
             return Err("stop the macro before changing it".to_owned());
         }
-        let engine = MacroEngine::new(definition.clone(), input_backend());
+        let _switch = self.inner.input_switch.lock().await;
+        let engine = MacroEngine::new(definition.clone(), self.engine_input());
         self.inner
             .macro_control
             .replace(engine, None)
@@ -1034,12 +1081,82 @@ impl AppState {
 
     /// Stopping drops the running engine after it releases every key, then starts a fresh one.
     pub async fn stop_macro(&self) -> CommandResult<MacroStatePayload> {
+        let _switch = self.inner.input_switch.lock().await;
         let definition = lock(&self.inner.macro_definition).clone();
-        let engine = MacroEngine::new(definition, input_backend());
+        let engine = MacroEngine::new(definition, self.engine_input());
         let result = self.inner.macro_control.replace(engine, None).await;
         self.emit_macro_state();
         result.map_err(|error| error.to_string())?;
         Ok(self.macro_state())
+    }
+
+    // -- input ----------------------------------------------------------------------------------
+
+    pub fn input_view(&self) -> InputView {
+        input_view(&lock(&self.inner.input))
+    }
+
+    /// A new engine's input: the current backend, or one that refuses when it is not connected.
+    fn engine_input(&self) -> Box<dyn InputBackend> {
+        let slot = lock(&self.inner.input);
+        match (slot.backend, slot.viiper.as_ref(), slot.error.as_deref()) {
+            (_, _, Some(error)) => Box::new(UnavailableInput::new(error)),
+            (InputBackendKind::Viiper, Some(viiper), None) => {
+                Box::new(SharedInputBackend(viiper.clone()))
+            }
+            (InputBackendKind::Viiper, None, None) => {
+                Box::new(UnavailableInput::new("VIIPER is not connected"))
+            }
+            (InputBackendKind::SendInput, _, None) => send_input(),
+        }
+    }
+
+    /// Choosing the backend that is already connected changes nothing; choosing it again after
+    /// it failed tries to connect once more.
+    pub async fn set_input_backend(&self, backend: InputBackendKind) -> CommandResult<InputView> {
+        let _switch = self.inner.input_switch.lock().await;
+        {
+            let slot = lock(&self.inner.input);
+            if slot.backend == backend && slot.error.is_none() {
+                return Ok(input_view(&slot));
+            }
+        }
+        if !matches!(
+            self.inner.macro_control.state(),
+            MacroState::Stopped | MacroState::Paused
+        ) {
+            return Err("stop or pause the macro before changing the input".to_owned());
+        }
+        let set = tauri::async_runtime::spawn_blocking(move || connect_input(backend))
+            .await
+            .map_err(|_| "the input could not be started".to_owned())??;
+        let definition = lock(&self.inner.macro_definition).clone();
+        let engine = MacroEngine::new(definition, set.engine);
+        if let Err(error) = self
+            .inner
+            .macro_control
+            .replace(engine, Some(set.phone))
+            .await
+        {
+            if let Some(viiper) = set.viiper {
+                let _ = tauri::async_runtime::spawn_blocking(move || close_input(&viiper)).await;
+            }
+            self.emit_macro_state();
+            return Err(error.to_string());
+        }
+        let previous = {
+            let mut slot = lock(&self.inner.input);
+            slot.backend = backend;
+            slot.error = None;
+            std::mem::replace(&mut slot.viiper, set.viiper)
+        };
+        if let Some(previous) = previous {
+            let _ = tauri::async_runtime::spawn_blocking(move || close_input(&previous)).await;
+        }
+        self.emit_macro_state();
+        self.update_config(|config| config.input.backend = backend)
+            .map_err(|_| "the input changed but could not be saved to disk".to_owned())?;
+        Ok(self.input_view())
     }
 
     // -- mobile ---------------------------------------------------------------------------------
@@ -1574,61 +1691,81 @@ fn validate_macro(definition: &MacroDefinition) -> CommandResult<()> {
     Ok(())
 }
 
+/// Where the VIIPER server listens; the app does not start it.
 #[cfg(windows)]
-fn input_backend() -> Box<dyn InputBackend> {
+const VIIPER_ADDRESS: ([u8; 4], u16) = ([127, 0, 0, 1], 3242);
+
+/// The input for `kind`: what the macro engine owns, what phone commands use and, for VIIPER,
+/// the connection both share, which must be closed when it is replaced. Blocking.
+fn connect_input(kind: InputBackendKind) -> CommandResult<InputSet> {
+    match kind {
+        InputBackendKind::SendInput => Ok(InputSet {
+            engine: send_input(),
+            phone: Arc::new(Mutex::new(send_input())),
+            viiper: None,
+        }),
+        InputBackendKind::Viiper => {
+            let shared = connect_viiper()?;
+            Ok(InputSet {
+                engine: Box::new(SharedInputBackend(shared.clone())),
+                phone: shared.clone(),
+                viiper: Some(shared),
+            })
+        }
+    }
+}
+
+struct InputSet {
+    engine: Box<dyn InputBackend>,
+    phone: SharedInput,
+    viiper: Option<SharedInput>,
+}
+
+impl InputSet {
+    /// Used when the chosen backend cannot connect, so nothing types with another one.
+    fn unavailable(reason: &str) -> Self {
+        Self {
+            engine: Box::new(UnavailableInput::new(reason)),
+            phone: Arc::new(Mutex::new(Box::new(UnavailableInput::new(reason)))),
+            viiper: None,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_input() -> Box<dyn InputBackend> {
     Box::new(crate::input::send_input::SendInputBackend::new())
 }
 
 #[cfg(not(windows))]
-fn input_backend() -> Box<dyn InputBackend> {
-    Box::new(UnavailableInput)
+fn send_input() -> Box<dyn InputBackend> {
+    Box::new(UnavailableInput::new(
+        "keyboard and mouse input is only available on Windows",
+    ))
+}
+
+#[cfg(windows)]
+fn connect_viiper() -> CommandResult<SharedInput> {
+    let (ip, port) = VIIPER_ADDRESS;
+    let backend = crate::input::viiper::ViiperBackend::connect((ip, port).into())
+        .map_err(|error| format!("VIIPER did not answer on 127.0.0.1:{port}: {error}"))?;
+    Ok(Arc::new(Mutex::new(Box::new(backend))))
 }
 
 #[cfg(not(windows))]
-use unavailable::UnavailableInput;
+fn connect_viiper() -> CommandResult<SharedInput> {
+    Err("VIIPER is only available on Windows".to_owned())
+}
 
-#[cfg(not(windows))]
-mod unavailable {
-    use crate::input::model::{InputBackend, InputError, Key, MouseButton};
-
-    /// Stands in where no input backend exists, so nothing can claim to have typed or clicked.
-    pub struct UnavailableInput;
-
-    impl InputBackend for UnavailableInput {
-        fn key_down(&mut self, _key: Key) -> Result<(), InputError> {
-            Err(unavailable())
-        }
-
-        fn key_up(&mut self, _key: Key) -> Result<(), InputError> {
-            Err(unavailable())
-        }
-
-        fn mouse_down(&mut self, _button: MouseButton) -> Result<(), InputError> {
-            Err(unavailable())
-        }
-
-        fn mouse_up(&mut self, _button: MouseButton) -> Result<(), InputError> {
-            Err(unavailable())
-        }
-
-        fn mouse_move(&mut self, _x: i32, _y: i32, _relative: bool) -> Result<(), InputError> {
-            Err(unavailable())
-        }
-
-        fn release_all(&mut self) -> Result<(), InputError> {
-            Ok(())
-        }
-
-        fn health(&mut self) -> Result<(), InputError> {
-            Err(unavailable())
-        }
-
-        fn foreground_window_title(&mut self) -> Result<Option<String>, InputError> {
-            Ok(None)
-        }
+fn input_view(slot: &InputSlot) -> InputView {
+    InputView {
+        backend: slot.backend,
+        supported: cfg!(windows),
+        error: slot.error.clone(),
     }
+}
 
-    fn unavailable() -> InputError {
-        InputError::Unsupported("keyboard and mouse input is only available on Windows".to_owned())
-    }
+/// Removes the VIIPER bus; blocking, as it talks to the VIIPER server.
+fn close_input(shared: &SharedInput) {
+    lock(shared).close();
 }

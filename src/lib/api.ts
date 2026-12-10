@@ -126,6 +126,16 @@ export interface SettingsView {
   streamFps: number;
 }
 
+export type InputBackendKind = "sendinput" | "viiper";
+
+export interface InputView {
+  backend: InputBackendKind;
+  /** False off Windows, where no backend can type. */
+  supported: boolean;
+  /** Why the chosen backend is not connected; nothing types until it is fixed. */
+  error: string | null;
+}
+
 export interface MonitorInfo {
   name: string;
   label: string;
@@ -140,6 +150,7 @@ export interface AppSnapshot {
   detector: DetectorStatus;
   macro: MacroSnapshot;
   mobile: MobileView;
+  input: InputView;
   notifications: NotificationsView;
   health: HealthView[];
   audioError: string | null;
@@ -155,6 +166,8 @@ export const updateSettings = (settings: SettingsView) => invoke<SettingsView>("
 export const testSound = () => invoke<void>("sound_test");
 export const stopSound = () => invoke<void>("sound_stop");
 
+export const getInput = () => invoke<InputView>("input_get");
+export const setInputBackend = (backend: InputBackendKind) => invoke<InputView>("input_set_backend", { backend });
 export const listMonitors = () => invoke<MonitorInfo[]>("capture_monitors");
 export const getDetectorStatus = () => invoke<DetectorStatus>("detector_status");
 export const startDetector = () => invoke<DetectorStatus>("detector_start");

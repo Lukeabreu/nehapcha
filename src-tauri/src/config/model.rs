@@ -100,6 +100,22 @@ impl Default for MobileConfig {
     }
 }
 
+/// What the macro and the phone type and click with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputBackendKind {
+    #[default]
+    #[serde(rename = "sendinput")]
+    SendInput,
+    #[serde(rename = "viiper")]
+    Viiper,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputConfig {
+    #[serde(default)]
+    pub backend: InputBackendKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationConfig {
     pub push_enabled: bool,
@@ -126,6 +142,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub mobile: MobileConfig,
     #[serde(default)]
+    pub input: InputConfig,
+    #[serde(default)]
     pub notifications: NotificationConfig,
     #[serde(default)]
     pub locale: Locale,
@@ -138,6 +156,7 @@ impl Default for AppConfig {
             audio: AudioConfig::default(),
             r#macro: MacroConfig::default(),
             mobile: MobileConfig::default(),
+            input: InputConfig::default(),
             notifications: NotificationConfig::default(),
             locale: Locale::PtBr,
         }

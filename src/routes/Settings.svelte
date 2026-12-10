@@ -35,9 +35,18 @@
   }
 
   let monitors = $state<api.MonitorInfo[] | null>(null);
-  onMount(async () => {
-    monitors = (await pending.run("monitors", api.listMonitors)) ?? null;
+  let input = $state<api.InputView | null>(null);
+  onMount(() => {
+    void pending.run("monitors", api.listMonitors).then((listed) => (monitors = listed ?? null));
+    void pending.run("inputLoad", api.getInput).then((view) => (input = view ?? null));
   });
+
+  async function changeInput(select: HTMLSelectElement, backend: api.InputBackendKind) {
+    const view = await pending.run("input", () => api.setInputBackend(backend));
+    if (view) input = view;
+    // A refused change leaves the select on what Rust still uses.
+    if (input) select.value = input.backend;
+  }
   const savedMonitorMissing = $derived(
     !!settings.capture.monitor && !!monitors && !monitors.some((monitor) => monitor.name === settings.capture.monitor)
   );
@@ -227,6 +236,40 @@
       {#if pending.errors.save}<p class="error" role="alert">{pending.errors.save}</p>{/if}
     </div>
   </form>
+
+  <section class="card" aria-labelledby="settings-input">
+    <h2 id="settings-input">{t("settings.input", locale)}</h2>
+    {#if input}
+      <label class="field">
+        <span>{t("settings.inputBackend", locale)}</span>
+        <select value={input.backend} aria-busy={pending.busy.input ?? false}
+          disabled={!input.supported || pending.busy.input}
+          onchange={(event) => changeInput(event.currentTarget, event.currentTarget.value as api.InputBackendKind)}>
+          <option value="sendinput">{t("settings.inputSendInput", locale)}</option>
+          <option value="viiper">{t("settings.inputViiper", locale)}</option>
+        </select>
+      </label>
+      {#if input.supported}
+        <p class="hint">{t("settings.inputHint", locale)}</p>
+      {:else}
+        <p class="hint">{t("settings.inputUnsupported", locale)}</p>
+      {/if}
+      {#if input.error}
+        <p class="error">{t("settings.inputError", locale)}: {input.error}</p>
+        {#if input.backend === "viiper" && input.supported}
+          <div class="row">
+            <button class="btn" type="button" aria-busy={pending.busy.input ?? false} disabled={pending.busy.input}
+              onclick={() => pending.run("input", () => api.setInputBackend("viiper")).then((view) => {
+                if (view) input = view;
+              })}>{t("settings.inputRetry", locale)}</button>
+          </div>
+        {/if}
+      {/if}
+      {#if pending.errors.input}<p class="error" role="alert">{pending.errors.input}</p>{/if}
+    {:else if pending.errors.inputLoad}
+      <p class="error">{t("settings.inputLoadError", locale)}: {pending.errors.inputLoad}</p>
+    {/if}
+  </section>
 
   {#if warnings.length}
     <section class="card" aria-labelledby="settings-warnings">

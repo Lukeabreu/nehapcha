@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +144,108 @@ pub trait InputBackend: Send + 'static {
     fn release_all(&mut self) -> Result<(), InputError>;
     fn health(&mut self) -> Result<(), InputError>;
     fn foreground_window_title(&mut self) -> Result<Option<String>, InputError>;
+    /// Gives back what the backend holds outside the process, such as a VIIPER bus; every
+    /// later call fails. Dropping the backend does the same.
+    fn close(&mut self) {}
+}
+
+/// One backend that the macro and the phone both type with.
+pub type SharedInput = Arc<Mutex<Box<dyn InputBackend>>>;
+
+/// Lets the macro engine own a handle to a shared backend.
+pub struct SharedInputBackend(pub SharedInput);
+
+impl SharedInputBackend {
+    fn backend(&self) -> MutexGuard<'_, Box<dyn InputBackend>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl InputBackend for SharedInputBackend {
+    fn key_down(&mut self, key: Key) -> Result<(), InputError> {
+        self.backend().key_down(key)
+    }
+
+    fn key_up(&mut self, key: Key) -> Result<(), InputError> {
+        self.backend().key_up(key)
+    }
+
+    fn mouse_down(&mut self, button: MouseButton) -> Result<(), InputError> {
+        self.backend().mouse_down(button)
+    }
+
+    fn mouse_up(&mut self, button: MouseButton) -> Result<(), InputError> {
+        self.backend().mouse_up(button)
+    }
+
+    fn mouse_move(&mut self, x: i32, y: i32, relative: bool) -> Result<(), InputError> {
+        self.backend().mouse_move(x, y, relative)
+    }
+
+    fn release_all(&mut self) -> Result<(), InputError> {
+        self.backend().release_all()
+    }
+
+    fn health(&mut self) -> Result<(), InputError> {
+        self.backend().health()
+    }
+
+    fn foreground_window_title(&mut self) -> Result<Option<String>, InputError> {
+        self.backend().foreground_window_title()
+    }
+}
+
+/// Stands in where no input works, so nothing can claim to have typed or clicked.
+pub struct UnavailableInput {
+    reason: String,
+}
+
+impl UnavailableInput {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    fn error(&self) -> InputError {
+        InputError::Unsupported(self.reason.clone())
+    }
+}
+
+impl InputBackend for UnavailableInput {
+    fn key_down(&mut self, _key: Key) -> Result<(), InputError> {
+        Err(self.error())
+    }
+
+    fn key_up(&mut self, _key: Key) -> Result<(), InputError> {
+        Err(self.error())
+    }
+
+    fn mouse_down(&mut self, _button: MouseButton) -> Result<(), InputError> {
+        Err(self.error())
+    }
+
+    fn mouse_up(&mut self, _button: MouseButton) -> Result<(), InputError> {
+        Err(self.error())
+    }
+
+    fn mouse_move(&mut self, _x: i32, _y: i32, _relative: bool) -> Result<(), InputError> {
+        Err(self.error())
+    }
+
+    fn release_all(&mut self) -> Result<(), InputError> {
+        Ok(())
+    }
+
+    fn health(&mut self) -> Result<(), InputError> {
+        Err(self.error())
+    }
+
+    fn foreground_window_title(&mut self) -> Result<Option<String>, InputError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Default)]

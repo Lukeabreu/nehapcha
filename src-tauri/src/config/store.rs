@@ -6,9 +6,10 @@ use std::{
 };
 
 use super::model::{
-    AppConfig, AudioConfig, CaptureConfig, CaptureMode, ConfigError, ConfigWarning, Locale,
-    MAX_MONITOR_NAME_CHARS, MAX_STREAM_FPS, MAX_VOLUME, MIN_INTERVAL_MS, MIN_STREAM_FPS,
-    MacroConfig, MobileConfig, NotificationConfig, is_valid_hotkey, is_valid_push_server,
+    AppConfig, AudioConfig, CaptureConfig, CaptureMode, ConfigError, ConfigWarning,
+    InputBackendKind, InputConfig, Locale, MAX_MONITOR_NAME_CHARS, MAX_STREAM_FPS, MAX_VOLUME,
+    MIN_INTERVAL_MS, MIN_STREAM_FPS, MacroConfig, MobileConfig, NotificationConfig,
+    is_valid_hotkey, is_valid_push_server,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +243,25 @@ pub(crate) fn parse_config_table(table: &toml::Table) -> ConfigLoad {
         &mut warnings,
     );
 
+    let input_backend = resolve_field(
+        table,
+        Some("input"),
+        "backend",
+        &[],
+        InputBackendKind::SendInput,
+        |value| {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| "input backend must be a string".to_owned())?;
+            match raw.to_ascii_lowercase().as_str() {
+                "sendinput" => Ok(InputBackendKind::SendInput),
+                "viiper" => Ok(InputBackendKind::Viiper),
+                _ => Err(format!("unsupported input backend '{raw}'")),
+            }
+        },
+        &mut warnings,
+    );
+
     let push_enabled = resolve_field(
         table,
         Some("notifications"),
@@ -312,6 +332,9 @@ pub(crate) fn parse_config_table(table: &toml::Table) -> ConfigLoad {
             mobile: MobileConfig {
                 stream_fps,
                 interactive,
+            },
+            input: InputConfig {
+                backend: input_backend,
             },
             notifications: NotificationConfig {
                 push_enabled,
