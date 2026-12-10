@@ -10,7 +10,9 @@ use opencv::{
 use crate::capture::Frame;
 
 use super::{
-    geometry::{BLUR_SIGMA, MATCH_THRESHOLD, MAX_SCALE, MIN_SCALE, REFINEMENT_OFFSETS, Rect},
+    geometry::{
+        BLUR_SIGMA, MATCH_THRESHOLD, MAX_SCALE, MIN_SCALE, MIN_WINDOW_STD, REFINEMENT_OFFSETS, Rect,
+    },
     watcher::ScaleSweep,
 };
 
@@ -173,6 +175,31 @@ impl TemplateMatcher {
         if scores.cols() != result_width || scores.rows() != result_height {
             return None;
         }
+        let mut sums = Mat::default();
+        let mut squares = Mat::default();
+        imgproc::integral2(&padded, &mut sums, &mut squares, core::CV_64F, core::CV_64F).ok()?;
+        let (sums, squares) = (
+            sums.data_typed::<f64>().ok()?,
+            squares.data_typed::<f64>().ok()?,
+        );
+        let stride = usize::try_from(padded.cols()).ok()? + 1;
+        let (template_width, template_height) = (
+            usize::try_from(template.cols()).ok()?,
+            usize::try_from(template.rows()).ok()?,
+        );
+        let area = (template_width * template_height) as f64;
+        let window_variance = |x: usize, y: usize| {
+            let top = y * stride;
+            let bottom = (y + template_height) * stride;
+            let total = |table: &[f64]| {
+                table[bottom + x + template_width]
+                    - table[top + x + template_width]
+                    - table[bottom + x]
+                    + table[top + x]
+            };
+            let mean = total(sums) / area;
+            total(squares) / area - mean * mean
+        };
 
         let mut best: Option<Match> = None;
         for y in 0..scores.rows() {
@@ -182,6 +209,11 @@ impl TemplateMatcher {
                 if visible_width * 10 < template.cols() * 9
                     || visible_height * 10 < template.rows() * 9
                 {
+                    continue;
+                }
+                // A flat window has no correlation to measure; OpenCV builds with IPP still score
+                // some of them near 1.0 from rounding noise.
+                if window_variance(x as usize, y as usize) < MIN_WINDOW_STD * MIN_WINDOW_STD {
                     continue;
                 }
                 let raw = *scores.at_2d::<f32>(y, x).ok()?;

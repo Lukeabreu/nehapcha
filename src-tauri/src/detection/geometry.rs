@@ -3,6 +3,8 @@ pub(crate) const MAX_SCALE: f32 = 2.5;
 pub(crate) const SCALE_STEP: f32 = 0.1;
 pub(crate) const MATCH_THRESHOLD: f32 = 0.85;
 pub(crate) const BLUR_SIGMA: f64 = 1.2;
+/// Gray levels of contrast a window needs before its match score means anything.
+pub(crate) const MIN_WINDOW_STD: f64 = 1.0;
 pub(crate) const REFINEMENT_OFFSETS: [f32; 4] = [-0.1, -0.05, 0.05, 0.1];
 pub(crate) const SWEEP_LANES: usize = 3;
 pub(crate) const SWEEP_LANE_SIZE: usize = 7;
