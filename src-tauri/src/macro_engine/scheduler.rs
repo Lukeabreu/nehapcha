@@ -345,13 +345,10 @@ impl Scheduler {
     fn shutdown(&mut self, responder: Option<Responder>) {
         self.generation = self.generation.saturating_add(1);
         self.queue.clear();
-        let was_faulted = self.state == MacroState::Faulted || self.faulted.load(Ordering::Acquire);
+        // A confirmed release is the neutral state `Faulted` waits for, so stopping clears it.
         let result = match self.release_all() {
-            Ok(()) if was_faulted || self.faulted.load(Ordering::Acquire) => {
-                self.set_state(MacroState::Faulted);
-                Err(MacroError::Faulted)
-            }
             Ok(()) => {
+                self.faulted.store(false, Ordering::Release);
                 self.set_state(MacroState::Stopped);
                 Ok(self.ack())
             }
