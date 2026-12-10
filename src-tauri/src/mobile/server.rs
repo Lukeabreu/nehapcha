@@ -637,7 +637,7 @@ impl MobileServer {
         let message = control_captcha_message(
             CaptchaMessageKind::Gone,
             session.session_id,
-            0,
+            last_frame_id,
             0,
             0,
             interactive,

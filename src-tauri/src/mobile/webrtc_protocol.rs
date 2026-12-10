@@ -404,6 +404,10 @@ pub fn control_captcha_message(
     );
     if let Some(object) = message.as_object_mut() {
         object.remove("image");
+        // The phone keeps a newer pending frame only when it knows where the old session ended.
+        if kind == CaptchaMessageKind::Gone && frame_id != 0 {
+            object.insert("frame_id".to_owned(), frame_id.into());
+        }
     }
     message
 }

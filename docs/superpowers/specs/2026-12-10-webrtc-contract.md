@@ -46,7 +46,8 @@ Mobile → desktop: os mesmos comandos JSON do protocolo v1 de hoje, com os mesm
 
 Desktop → mobile: `state`, `result`, `push`, `waiting`, `captcha` e o novo `{"type":"pong","t":<mesmo t>}`.
 
-- `captcha` no `control` tem os mesmos campos do v1 **sem** `image`: `{"type":"captcha","event":"appeared","session_id":3,"frame_id":120,"profile":"daeva","width":250,"height":270,"interactive":true,"expires_at":1790000120000}`; `gone` mantém `{"type":"captcha","event":"gone","session_id":3,"interactive":true}`.
+- `captcha` no `control` tem os mesmos campos do v1 **sem** `image`: `{"type":"captcha","event":"appeared","session_id":3,"frame_id":120,"profile":"daeva","width":250,"height":270,"interactive":true,"expires_at":1790000120000}`; `gone` é `{"type":"captcha","event":"gone","session_id":3,"frame_id":131,"interactive":true}`, onde `frame_id` é o último `frame_id` da sessão que terminou (nunca 0; o campo falta quando a sessão não teve frame).
+- Ao receber o `gone` do `control`, o mobile limpa a sessão, mas guarda como pendente o frame exibido ou pendente cujo `frame_id` seja maior que o `frame_id` do `gone`: ele já é da sessão seguinte e é aplicado quando o `appeared` dela chegar (regra da seção 5). Sem o campo `frame_id`, o `gone` limpa tudo, como antes.
 - `appeared` e `gone` vão no `control`. Frames `updated` vão só no `frames`.
 - Ao abrir a sessão, o desktop envia no `control`, nesta ordem: `state` atual e o snapshot (`waiting` ou `captcha` `appeared` da sessão ativa, com `interactive` atual). Em seguida envia no `frames` o JPEG mais recente da sessão ativa, se existir. O registro do cliente para broadcasts e a leitura do snapshot acontecem na mesma seção crítica do estado de sessão (mesma regra de `register_client` hoje).
 
@@ -66,7 +67,7 @@ Cada mensagem binária: cabeçalho de 18 bytes **big-endian** seguido do JPEG cr
 
 - Mensagem com menos de 18 bytes, `kind` desconhecido ou `kind` 1/2 sem JPEG é descartada pelo receptor.
 - `frame_id` cresce monotonicamente entre sessões durante a vida do processo desktop (o `appeared` da sessão N+1 tem `frame_id` maior que qualquer frame da sessão N). Numa `pc_session` nova o mobile zera o estado de frames.
-- `kind = 3` (gone) leva no `frame_id` o último `frame_id` da sessão que terminou (nunca 0), `width`/`height` 0 e nenhum JPEG. Como `frames` não é ordenado, o mobile só limpa a imagem com um gone binário cujo `frame_id` seja maior ou igual ao `frame_id` do `appeared` atual; o `gone` do `control` sempre limpa.
+- `kind = 3` (gone) leva no `frame_id` o último `frame_id` da sessão que terminou (nunca 0), `width`/`height` 0 e nenhum JPEG. Como `frames` não é ordenado, o mobile só limpa a imagem com um gone binário cujo `frame_id` seja maior ou igual ao `frame_id` do `appeared` atual; o `gone` do `control` sempre limpa a sessão, e com `frame_id` preserva como pendente um frame mais novo que ele (seção 4).
 - Não há ponteiro do PC (`pointer`) neste protocolo: o desktop nunca o envia; o mobile mostra só o próprio marcador de toque.
 - O desktop não envia frame cujo `frame_id` passe de `u32::MAX` ou cujas dimensões passem de `u16::MAX` (conta como drop).
 - O mobile associa frames à sessão do último `captcha` `appeared` do `control`: exibe um frame somente com sessão ativa e `frame_id` maior ou igual ao `frame_id` do `appeared` e maior que o último exibido. Um frame que chegue antes do `appeared` fica pendente (um só) e é aplicado se cumprir a regra quando o `appeared` chegar. `gone` limpa a imagem conforme a regra do `kind = 3` acima.
