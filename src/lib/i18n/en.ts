@@ -54,6 +54,7 @@ export const en = {
   "macro.repeat": "Repeat",
   "macro.repeatOnce": "Once",
   "macro.repeatLoop": "Loop",
+  "macro.loopNeedsDelay": "A looping macro needs at least one delay.",
   "macro.targetWindow": "Target window (optional)",
   "macro.actions": "Actions",
   "macro.noActions": "No actions yet.",

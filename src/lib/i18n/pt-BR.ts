@@ -54,6 +54,7 @@ export const ptBR = {
   "macro.repeat": "Repetição",
   "macro.repeatOnce": "Uma vez",
   "macro.repeatLoop": "Em loop",
+  "macro.loopNeedsDelay": "Um macro em repetição precisa de pelo menos uma espera.",
   "macro.targetWindow": "Janela alvo (opcional)",
   "macro.actions": "Ações",
   "macro.noActions": "Nenhuma ação cadastrada.",

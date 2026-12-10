@@ -67,8 +67,13 @@
     draft.actions.splice(target, 0, item);
   }
 
+  let repeatError = $state<string | null>(null);
+
   async function save() {
     const definition = $state.snapshot(draft);
+    const hasDelay = definition.actions.some((action) => "delay" in action && action.delay.duration_ms > 0);
+    repeatError = definition.repeat === "Loop" && !hasDelay ? t("macro.loopNeedsDelay", locale) : null;
+    if (repeatError) return;
     definition.targetWindow = definition.targetWindow?.trim() || null;
     const snapshot = await pending.run("save", () => api.saveMacro(definition));
     if (snapshot) {
@@ -111,11 +116,13 @@
       <button class="btn" type="button" aria-pressed={capturing} onclick={() => (capturing = !capturing)}>{t("macro.recordHotkey", locale)}</button>
       <label class="field">
         <span>{t("macro.repeat", locale)}</span>
-        <select bind:value={draft.repeat}>
+        <select bind:value={draft.repeat} aria-invalid={repeatError ? true : undefined}
+          aria-describedby={repeatError ? "macro-repeat-error" : undefined}>
           <option value="Once">{t("macro.repeatOnce", locale)}</option>
           <option value="Loop">{t("macro.repeatLoop", locale)}</option>
         </select>
       </label>
+      {#if repeatError}<p class="error" id="macro-repeat-error" role="alert">{repeatError}</p>{/if}
       <label class="field">
         <span>{t("macro.targetWindow", locale)}</span>
         <input type="text" maxlength="256" value={draft.targetWindow ?? ""}
